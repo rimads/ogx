@@ -102,6 +102,7 @@ from ogx_api import (
     OpenAIResponseUsageInputTokensDetails,
     OpenAIResponseUsageOutputTokensDetails,
     OpenAIToolMessageParam,
+    OpenAIUserMessageParam,
     ResponseItemInclude,
     ResponseStreamOptions,
     ResponseTruncation,
@@ -165,6 +166,11 @@ class _ContextLengthRetryError(Exception):
 _SERVER_SIDE_BUILTIN_TOOL_NAMES = frozenset({"web_search", "file_search"})
 
 _MAX_HALLUCINATED_TOOL_RETRIES = 3
+
+_MAX_TOOL_CALLS_REACHED_PROMPT = (
+    "The tool call limit for this response has been reached. Do not call any more tools. "
+    "Answer the request now using the tool results you already have."
+)
 
 _GUARDRAIL_BATCH_CHARS = 200
 
@@ -670,13 +676,18 @@ class StreamingResponseOrchestrator:
                     ]
                 # Past max_tool_calls a server-side call is only skipped, so stop offering
                 # those tools; otherwise the model can keep asking and never answer.
+                request_messages = messages
                 if self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls:
                     function_names = self._function_tool_names()
+                    offered_tools = effective_tools or []
                     effective_tools = [
                         tool
-                        for tool in effective_tools or []
+                        for tool in offered_tools
                         if not self._is_capped_tool(tool.get("function", {}).get("name"), function_names)
                     ] or None
+                    # Request-only nudge: without it some models write the next tool call as text.
+                    if len(effective_tools or []) < len(offered_tools):
+                        request_messages = [*messages, OpenAIUserMessageParam(content=_MAX_TOOL_CALLS_REACHED_PROMPT)]
                     if not effective_tools or (
                         isinstance(chat_tool_choice, dict)
                         and self._is_capped_tool(chat_tool_choice.get("function", {}).get("name"), function_names)
@@ -702,7 +713,7 @@ class StreamingResponseOrchestrator:
 
                 params = OpenAIChatCompletionRequestWithExtraBody(
                     model=self.ctx.model,
-                    messages=messages,
+                    messages=request_messages,
                     # Pydantic models are dict-compatible but mypy treats them as distinct types
                     tools=effective_tools,  # type: ignore[arg-type]
                     tool_choice=chat_tool_choice,

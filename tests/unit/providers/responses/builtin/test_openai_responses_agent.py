@@ -15,10 +15,12 @@ from openai.types.chat.chat_completion_chunk import (
     ChoiceDeltaToolCallFunction,
 )
 
+from ogx.providers.inline.responses.builtin.responses.streaming import _MAX_TOOL_CALLS_REACHED_PROMPT
 from ogx_api import (
     ContextLengthExceededError,
     InternalServerError,
     OpenAISystemMessageParam,
+    OpenAIUserMessageParam,
 )
 from ogx_api.openai_responses import (
     OpenAIResponseError,
@@ -668,6 +670,92 @@ async def test_max_tool_calls_keeps_function_tool_named_like_builtin(
     assert _offered_tool_names(calls[1]) == ["file_search"]
     assert result.status == "completed"
     assert isinstance(result.output[-1], OpenAIResponseMessage)
+
+
+def _has_answer_prompt(messages):
+    return any(getattr(m, "content", None) == _MAX_TOOL_CALLS_REACHED_PROMPT for m in messages)
+
+
+async def test_max_tool_calls_asks_model_to_answer(
+    openai_responses_impl, mock_inference_api, mock_responses_store, web_search_tool
+):
+    """The call that drops capped tools tells the model to answer; the prompt is not stored or returned."""
+    mock_inference_api.openai_chat_completion.side_effect = _web_search_until_dropped_stream
+
+    result = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input="Test input",
+            model="gpt-4o",
+            tools=[OpenAIResponseInputToolWebSearch(type="web_search")],
+            max_tool_calls=1,
+            store=True,
+            stream=False,
+        )
+    )
+
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 2
+    assert not _has_answer_prompt(calls[0].args[0].messages)
+    last_message = calls[1].args[0].messages[-1]
+    assert isinstance(last_message, OpenAIUserMessageParam)
+    assert last_message.content == _MAX_TOOL_CALLS_REACHED_PROMPT
+    assert _MAX_TOOL_CALLS_REACHED_PROMPT not in result.model_dump_json()
+    mock_responses_store.upsert_response_object.assert_awaited()
+    for call in mock_responses_store.upsert_response_object.call_args_list:
+        assert not _has_answer_prompt(call.kwargs["messages"])
+        assert _MAX_TOOL_CALLS_REACHED_PROMPT not in call.kwargs["response_object"].model_dump_json()
+
+
+async def test_max_tool_calls_answer_prompt_not_streamed(openai_responses_impl, mock_inference_api, web_search_tool):
+    """The answer prompt never appears in streamed events."""
+    mock_inference_api.openai_chat_completion.side_effect = _web_search_until_dropped_stream
+
+    stream = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input="Test input",
+            model="gpt-4o",
+            tools=[OpenAIResponseInputToolWebSearch(type="web_search")],
+            max_tool_calls=1,
+            stream=True,
+        )
+    )
+    events = [event async for event in stream]
+
+    assert events[-1].type == "response.completed"
+    assert _has_answer_prompt(mock_inference_api.openai_chat_completion.call_args_list[-1].args[0].messages)
+    assert all(_MAX_TOOL_CALLS_REACHED_PROMPT not in event.model_dump_json() for event in events)
+
+
+@pytest.mark.parametrize("max_tool_calls", [None, 2])
+async def test_answer_prompt_absent_below_max_tool_calls(
+    openai_responses_impl, mock_inference_api, web_search_tool, max_tool_calls
+):
+    """Calls that still offer the built-in tools carry no answer prompt."""
+    n_calls = {"count": 0}
+
+    def search_once(params):
+        n_calls["count"] += 1
+        if n_calls["count"] == 1:
+            return _web_search_until_dropped_stream(params)
+        return _call_until_dropped_stream(params, "never_offered")
+
+    mock_inference_api.openai_chat_completion.side_effect = search_once
+
+    result = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input="Test input",
+            model="gpt-4o",
+            tools=[OpenAIResponseInputToolWebSearch(type="web_search")],
+            max_tool_calls=max_tool_calls,
+            stream=False,
+        )
+    )
+
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 2
+    assert _offered_tool_names(calls[1]) == ["web_search"]
+    assert not any(_has_answer_prompt(call.args[0].messages) for call in calls)
+    assert result.status == "completed"
 
 
 @patch("ogx.providers.utils.tools.mcp.validate_mcp_endpoint")

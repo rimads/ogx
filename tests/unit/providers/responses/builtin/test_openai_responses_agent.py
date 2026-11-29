@@ -14,8 +14,13 @@ from openai.types.chat.chat_completion_chunk import (
     ChoiceDeltaToolCall,
     ChoiceDeltaToolCallFunction,
 )
+from openai.types.completion_usage import CompletionUsage
 
-from ogx.providers.inline.responses.builtin.responses.streaming import _MAX_TOOL_CALLS_REACHED_PROMPT
+from ogx.providers.inline.responses.builtin.responses.streaming import (
+    _MAX_TOOL_CALLS_FALLBACK_ANSWER,
+    _MAX_TOOL_CALLS_REACHED_PROMPT,
+    _MAX_TOOL_CALLS_RETRY_PROMPT,
+)
 from ogx_api import (
     ContextLengthExceededError,
     InternalServerError,
@@ -756,6 +761,175 @@ async def test_answer_prompt_absent_below_max_tool_calls(
     assert _offered_tool_names(calls[1]) == ["web_search"]
     assert not any(_has_answer_prompt(call.args[0].messages) for call in calls)
     assert result.status == "completed"
+
+
+_TOOL_CALL_TEXT = (
+    "<tool_call>web_search\n<arg_key>query</arg_key>\n"
+    "<arg_value>insulin glargine Lantus FDA safety label change 2025 2026</arg_value>\n</tool_call>"
+)
+
+
+def _search_then_answers(answers):
+    """A model that searches while web_search is offered, then writes each of answers in turn."""
+    calls = {"count": 0}
+
+    def fake_inference(params):
+        if "web_search" in {tool["function"]["name"] for tool in params.tools or []}:
+            return _web_search_until_dropped_stream(params)
+        text = answers[calls["count"]]
+        calls["count"] += 1
+
+        async def stream():
+            for start in range(0, len(text), 5):
+                yield ChatCompletionChunk(
+                    id="test_123",
+                    choices=[Choice(index=0, delta=ChoiceDelta(role="assistant", content=text[start : start + 5]))],
+                    created=1234567890,
+                    model="gpt-4o",
+                    object="chat.completion.chunk",
+                )
+            yield ChatCompletionChunk(
+                id="test_123",
+                choices=[Choice(index=0, delta=ChoiceDelta(), finish_reason="stop")],
+                created=1234567890,
+                model="gpt-4o",
+                object="chat.completion.chunk",
+                usage=CompletionUsage(prompt_tokens=100, completion_tokens=10, total_tokens=110),
+            )
+
+        return stream()
+
+    return fake_inference
+
+
+async def _create_capped(openai_responses_impl, stream, max_tool_calls=1):
+    result = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input="Test input",
+            model="gpt-4o",
+            tools=[OpenAIResponseInputToolWebSearch(type="web_search")],
+            max_tool_calls=max_tool_calls,
+            store=True,
+            stream=stream,
+        )
+    )
+    if not stream:
+        return result, [result]
+    events = [event async for event in result]
+    assert events[-1].type == "response.completed"
+    return events[-1].response, events
+
+
+def _streamed_text(events):
+    return "".join(event.delta for event in events if getattr(event, "type", None) == "response.output_text.delta")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_max_tool_calls_retries_tool_call_text(
+    openai_responses_impl, mock_inference_api, mock_responses_store, web_search_tool, stream
+):
+    """A capped answer that opens with tool-call text is discarded and retried once; its tokens still count."""
+    mock_inference_api.openai_chat_completion.side_effect = _search_then_answers(
+        ["\n " + _TOOL_CALL_TEXT, "Here is the answer."]
+    )
+
+    response, events = await _create_capped(openai_responses_impl, stream)
+
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 3
+    assert calls[2].args[0].tools is None
+    assert calls[2].args[0].messages[-1].content == _MAX_TOOL_CALLS_RETRY_PROMPT
+    assert response.output[-1].content[0].text == "Here is the answer."
+    assert len([item for item in response.output if isinstance(item, OpenAIResponseMessage)]) == 1
+    assert response.usage.input_tokens == 200
+    assert response.usage.output_tokens == 20
+    if stream:
+        assert _streamed_text(events) == "Here is the answer."
+    for item in [
+        *events,
+        *(c.kwargs["response_object"] for c in mock_responses_store.upsert_response_object.call_args_list),
+    ]:
+        assert "tool_call>" not in item.model_dump_json()
+    for call in mock_responses_store.upsert_response_object.call_args_list:
+        assert all("tool_call>" not in str(getattr(m, "content", "")) for m in call.kwargs["messages"])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("retry_text", "expected"),
+    [
+        (
+            _TOOL_CALL_TEXT + "\n<tool_call>web_open\nurl=https://example.com</arg_value>",
+            _MAX_TOOL_CALLS_FALLBACK_ANSWER,
+        ),
+        (
+            _TOOL_CALL_TEXT + "\n\nThe Lantus label was last updated in 2025.",
+            "The Lantus label was last updated in 2025.",
+        ),
+    ],
+)
+async def test_max_tool_calls_tool_call_text_twice(
+    openai_responses_impl, mock_inference_api, web_search_tool, stream, retry_text, expected
+):
+    """When the retry also opens with tool-call text, only its plain text (or a fallback) reaches the client."""
+    mock_inference_api.openai_chat_completion.side_effect = _search_then_answers(
+        ["<|tool_call|>web_search", retry_text]
+    )
+
+    response, events = await _create_capped(openai_responses_impl, stream)
+
+    assert len(mock_inference_api.openai_chat_completion.call_args_list) == 3
+    assert response.output[-1].content[0].text == expected
+    assert response.usage.output_tokens == 20
+    if stream:
+        assert _streamed_text(events) == expected
+    assert all("<tool_call" not in e.model_dump_json() and "<|tool_call" not in e.model_dump_json() for e in events)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_max_tool_calls_plain_answer_streams_unchanged(
+    openai_responses_impl, mock_inference_api, web_search_tool, stream
+):
+    """A capped answer that is plain text, including one opening with '<', is streamed as is without a retry."""
+    answer = "<b>Insulin</b> glargine: no 2025 label change was found."
+    mock_inference_api.openai_chat_completion.side_effect = _search_then_answers([answer])
+
+    response, events = await _create_capped(openai_responses_impl, stream)
+
+    assert len(mock_inference_api.openai_chat_completion.call_args_list) == 2
+    assert response.output[-1].content[0].text == answer
+    if stream:
+        deltas = [e.delta for e in events if getattr(e, "type", None) == "response.output_text.delta"]
+        # Decided on the first chunk, so the text streams in the model's own pieces.
+        assert deltas[0] == answer[:5]
+        assert "".join(deltas) == answer
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("max_tool_calls", [None, 2])
+async def test_tool_call_text_not_retried_below_max_tool_calls(
+    openai_responses_impl, mock_inference_api, web_search_tool, stream, max_tool_calls
+):
+    """Calls that still offer the capped tools are neither held back nor retried."""
+    n_calls = {"count": 0}
+    answer_stream = _search_then_answers([_TOOL_CALL_TEXT])
+
+    def search_once(params):
+        n_calls["count"] += 1
+        if n_calls["count"] == 1:
+            return _web_search_until_dropped_stream(params)
+        return answer_stream(params.model_copy(update={"tools": None}))
+
+    mock_inference_api.openai_chat_completion.side_effect = search_once
+
+    response, events = await _create_capped(openai_responses_impl, stream, max_tool_calls=max_tool_calls)
+
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 2
+    assert _offered_tool_names(calls[1]) == ["web_search"]
+    assert response.output[-1].content[0].text == _TOOL_CALL_TEXT
+    if stream:
+        assert _streamed_text(events) == _TOOL_CALL_TEXT
 
 
 @patch("ogx.providers.utils.tools.mcp.validate_mcp_endpoint")

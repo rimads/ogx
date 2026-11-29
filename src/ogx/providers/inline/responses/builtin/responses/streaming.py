@@ -4,6 +4,7 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -42,7 +43,9 @@ from ogx_api import (
     OpenAIChatCompletionUsage,
     OpenAIChatCompletionWithReasoning,
     OpenAIChoice,
+    OpenAIChoiceDelta,
     OpenAIChoiceLogprobs,
+    OpenAIChunkChoice,
     OpenAIFinishReason,
     OpenAIMessageParam,
     OpenAIResponseContentPartOutputText,
@@ -157,6 +160,20 @@ class _InferenceResult:
         self.messages: list[OpenAIMessageParam] | None = None
 
 
+def _unwrap_chunk(raw_chunk: Any) -> Any:
+    return raw_chunk.chunk if isinstance(raw_chunk, OpenAIChatCompletionChunkWithReasoning) else raw_chunk
+
+
+def _starts_with_tool_call_text(text: str) -> bool | None:
+    """Whether text opens with tool-call markup; None while its start is still undecided."""
+    head = text.lstrip()
+    if head.startswith(_TOOL_CALL_TEXT_OPENERS):
+        return True
+    if not head or any(opener.startswith(head) for opener in _TOOL_CALL_TEXT_OPENERS):
+        return None
+    return False
+
+
 class _ContextLengthRetryError(Exception):
     """Raised by _run_inference_loop to request a context-length truncation retry."""
 
@@ -170,6 +187,20 @@ _MAX_HALLUCINATED_TOOL_RETRIES = 3
 _MAX_TOOL_CALLS_REACHED_PROMPT = (
     "The tool call limit for this response has been reached. Do not call any more tools. "
     "Answer the request now using the tool results you already have."
+)
+_MAX_TOOL_CALLS_RETRY_PROMPT = (
+    "Tools are disabled for the rest of this response. Reply to the user in plain text only, "
+    "using the tool results you already have. Do not write tool calls."
+)
+_MAX_TOOL_CALLS_FALLBACK_ANSWER = (
+    "I reached the search limit for this reply before I could write an answer. "
+    "Please narrow the question or ask about one part at a time."
+)
+# Openers of tool calls written as text (Hermes/GLM, Llama, special-token styles).
+_TOOL_CALL_TEXT_OPENERS = ("<tool_call>", "<function=", "<|tool_call")
+_TOOL_CALL_TEXT_BLOCK = re.compile(
+    r"<tool_call>.*?(?:</tool_call>|\Z)|<function=.*?(?:</function>|\Z)|<\|tool_call.*?(?:<\|tool_calls?_end\|>|\Z)",
+    re.DOTALL,
 )
 
 _GUARDRAIL_BATCH_CHARS = 200
@@ -677,6 +708,7 @@ class StreamingResponseOrchestrator:
                 # Past max_tool_calls a server-side call is only skipped, so stop offering
                 # those tools; otherwise the model can keep asking and never answer.
                 request_messages = messages
+                tools_dropped = False
                 if self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls:
                     function_names = self._function_tool_names()
                     offered_tools = effective_tools or []
@@ -686,7 +718,8 @@ class StreamingResponseOrchestrator:
                         if not self._is_capped_tool(tool.get("function", {}).get("name"), function_names)
                     ] or None
                     # Request-only nudge: without it some models write the next tool call as text.
-                    if len(effective_tools or []) < len(offered_tools):
+                    tools_dropped = len(effective_tools or []) < len(offered_tools)
+                    if tools_dropped:
                         request_messages = [*messages, OpenAIUserMessageParam(content=_MAX_TOOL_CALLS_REACHED_PROMPT)]
                     if not effective_tools or (
                         isinstance(chat_tool_choice, dict)
@@ -733,30 +766,18 @@ class StreamingResponseOrchestrator:
                     presence_penalty=self.presence_penalty,
                     **(self.extra_body or {}),
                 )
-                # Use reasoning-aware method when reasoning is explicitly requested
-                completion_result: (
-                    OpenAIChatCompletionWithReasoning
-                    | OpenAIChatCompletion
-                    | AsyncIterator[OpenAIChatCompletionChunkWithReasoning]
-                    | AsyncIterator[OpenAIChatCompletionChunk]
-                    | None
-                ) = None
-                if self.reasoning and self.reasoning.effort and self.reasoning.effort != "none":
-                    try:
-                        # Pass a copy — the router mutates params.model (strips provider prefix).
-                        # Keep original params intact in-case of fallback to regular CC.
-                        # NOTE : Is a deep-copy necessary ?
-                        completion_result = await self.inference_api.openai_chat_completions_with_reasoning(
-                            params.model_copy()
-                        )
-                    except (NotImplementedError, AttributeError, ValueError):
-                        logger.critical(
-                            "Provider does not support reasoning in chat completions. "
-                            "Falling back to regular chat completion."
-                        )
-                        completion_result = await self.inference_api.openai_chat_completion(params)
-                else:
-                    completion_result = await self.inference_api.openai_chat_completion(params)
+                # Copy before the first call: the router mutates params.model.
+                retry_params = (
+                    params.model_copy(
+                        update={"messages": [*messages, OpenAIUserMessageParam(content=_MAX_TOOL_CALLS_RETRY_PROMPT)]}
+                    )
+                    if tools_dropped
+                    else None
+                )
+                completion_result = await self._create_chat_completion(params)
+                if retry_params is not None:
+                    # Some models still answer a tool-less call with tool-call text; don't stream that.
+                    completion_result = self._guard_capped_answer(completion_result, retry_params)
 
                 # Process streaming chunks and build complete response
                 completion_result_data = None
@@ -954,6 +975,85 @@ class StreamingResponseOrchestrator:
                 sequence_number=self.sequence_number,
             )
             return
+
+    async def _create_chat_completion(self, params: OpenAIChatCompletionRequestWithExtraBody) -> Any:
+        """Call inference, using the reasoning-aware method when reasoning is explicitly requested."""
+        completion_result: (
+            OpenAIChatCompletionWithReasoning
+            | OpenAIChatCompletion
+            | AsyncIterator[OpenAIChatCompletionChunkWithReasoning]
+            | AsyncIterator[OpenAIChatCompletionChunk]
+            | None
+        ) = None
+        if self.reasoning and self.reasoning.effort and self.reasoning.effort != "none":
+            try:
+                # Pass a copy — the router mutates params.model (strips provider prefix).
+                # Keep original params intact in-case of fallback to regular CC.
+                # NOTE : Is a deep-copy necessary ?
+                completion_result = await self.inference_api.openai_chat_completions_with_reasoning(params.model_copy())
+            except (NotImplementedError, AttributeError, ValueError):
+                logger.critical(
+                    "Provider does not support reasoning in chat completions. Falling back to regular chat completion."
+                )
+                completion_result = await self.inference_api.openai_chat_completion(params)
+        else:
+            completion_result = await self.inference_api.openai_chat_completion(params)
+        return completion_result
+
+    async def _guard_capped_answer(
+        self, completion_result: Any, retry_params: OpenAIChatCompletionRequestWithExtraBody
+    ) -> AsyncIterator[Any]:
+        """Stream a capped call's chunks, holding the start back until it is known not to be tool-call text.
+
+        Text that opens with tool-call markup is discarded and the call retried once; if the retry
+        does the same, its text minus the markup (or a short fallback) is the answer.
+        """
+        text = ""
+        last_chunk = None
+        for attempt in range(2):
+            if attempt:
+                logger.warning("Discarding capped answer that starts with tool-call text; retrying once")
+                completion_result = await self._create_chat_completion(retry_params)
+            held: list[Any] = []
+            text = ""
+            is_markup: bool | None = None
+            async for raw_chunk in completion_result:
+                if is_markup is False:
+                    yield raw_chunk
+                    continue
+                held.append(raw_chunk)
+                last_chunk = _unwrap_chunk(raw_chunk)
+                text += "".join(choice.delta.content or "" for choice in last_chunk.choices)
+                if is_markup is None:
+                    has_tool_calls = any(choice.delta.tool_calls for choice in last_chunk.choices)
+                    is_markup = False if has_tool_calls else _starts_with_tool_call_text(text)
+                    if is_markup is False:
+                        for held_chunk in held:
+                            yield held_chunk
+                        held = []
+            if not is_markup:
+                for held_chunk in held:
+                    yield held_chunk
+                return
+            # The discarded text never reaches the stream, but its tokens still count.
+            for held_chunk in held:
+                self._accumulate_chunk_usage(_unwrap_chunk(held_chunk))
+
+        answer = _TOOL_CALL_TEXT_BLOCK.sub("", text).strip()
+        if len(answer) < 20 or "<arg_" in answer or "tool_call" in answer:
+            answer = _MAX_TOOL_CALLS_FALLBACK_ANSWER
+        logger.warning("Capped answer was tool-call text twice; returning the remaining text or a fallback")
+        assert last_chunk is not None
+        yield OpenAIChatCompletionChunk(
+            id=last_chunk.id,
+            created=last_chunk.created,
+            model=last_chunk.model,
+            choices=[
+                OpenAIChunkChoice(
+                    index=0, delta=OpenAIChoiceDelta(role="assistant", content=answer), finish_reason="stop"
+                )
+            ],
+        )
 
     def _is_server_side_tool(self, name: str | None) -> bool:
         """Whether a chat tool name is a server-executed built-in or MCP tool."""

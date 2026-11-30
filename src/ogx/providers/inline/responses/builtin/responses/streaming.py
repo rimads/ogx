@@ -4,7 +4,6 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
-import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -18,6 +17,7 @@ from opentelemetry import trace
 from ogx.log import get_logger
 from ogx.providers.utils.inference.openai_compat import convert_tooldef_to_openai_tool
 from ogx.providers.utils.inference.prompt_adapter import interleaved_content_as_str
+from ogx.providers.utils.inference.stream_utils import close_async_stream
 from ogx.providers.utils.tools.mcp import list_mcp_tools, validate_mcp_endpoint
 from ogx_api import (
     AllowedToolsFilter,
@@ -164,14 +164,79 @@ def _unwrap_chunk(raw_chunk: Any) -> Any:
     return raw_chunk.chunk if isinstance(raw_chunk, OpenAIChatCompletionChunkWithReasoning) else raw_chunk
 
 
-def _starts_with_tool_call_text(text: str) -> bool | None:
-    """Whether text opens with tool-call markup; None while its start is still undecided."""
-    head = text.lstrip()
-    if head.startswith(_TOOL_CALL_TEXT_OPENERS):
-        return True
-    if not head or any(opener.startswith(head) for opener in _TOOL_CALL_TEXT_OPENERS):
-        return None
-    return False
+def _opener_prefix_len(text: str) -> int:
+    """Length of the longest suffix of text that could still grow into a tool-call opener."""
+    for n in range(min(len(text), _MAX_TOOL_CALL_OPENER_LEN - 1), 0, -1):
+        if any(opener.startswith(text[-n:]) for opener in _TOOL_CALL_TEXT_OPENERS):
+            return n
+    return 0
+
+
+class _ToolCallTextScanner:
+    """Finds tool-call markup in streamed text, holding back only a tail that could still open it."""
+
+    def __init__(self) -> None:
+        self.held = ""
+        self.visible = False
+
+    def feed(self, text: str) -> tuple[str, bool]:
+        """Return the text that is safe to send now and whether an opener was found (the scan ends there)."""
+        buf = self.held + text
+        self.held = ""
+        cut = min((i for i in (buf.find(o) for o in _TOOL_CALL_TEXT_OPENERS) if i >= 0), default=-1)
+        if cut >= 0:
+            out = buf[:cut]
+            return (out if self.visible or out.strip() else ""), True
+        n = _opener_prefix_len(buf)
+        out = buf[: len(buf) - n]
+        if not self.visible and not out.strip():
+            # Leading whitespace waits for the first visible character.
+            self.held = buf
+            return "", False
+        self.visible = True
+        self.held = buf[len(buf) - n :]
+        return out, False
+
+    def finish(self) -> str:
+        """The held tail at stream end, minus a partial opener such as a cut-off "<tool_c"."""
+        tail, self.held = self.held, ""
+        n = _opener_prefix_len(tail)
+        return tail[: len(tail) - n] if n >= 2 else tail
+
+
+def _with_content(chunk: Any, content: str | None, keep_end: bool) -> Any:
+    """Copy of a chunk with its text replaced; finish, usage and logprobs dropped unless keep_end."""
+    end: dict[str, Any] = {} if keep_end else {"finish_reason": None, "logprobs": None}
+    choices = [
+        choice.model_copy(
+            update={"delta": choice.delta.model_copy(update={"content": content if i == 0 else None}), **end}
+        )
+        for i, choice in enumerate(chunk.choices)
+    ]
+    return chunk.model_copy(update={"choices": choices, **({} if keep_end else {"usage": None})})
+
+
+def _reasoning_only(chunk: Any, reasoning: str) -> OpenAIChatCompletionChunkWithReasoning:
+    bare = _with_content(chunk, None, keep_end=False)
+    for choice in bare.choices:
+        choice.delta = choice.delta.model_copy(update={"tool_calls": None})
+    return OpenAIChatCompletionChunkWithReasoning(chunk=bare, reasoning_content=reasoning)
+
+
+def _synthetic_chunk(template: Any, content: str | None = None, finish_reason: OpenAIFinishReason | None = None) -> Any:
+    return OpenAIChatCompletionChunk(
+        id=template.id,
+        created=template.created,
+        model=template.model,
+        choices=[OpenAIChunkChoice(index=0, delta=OpenAIChoiceDelta(content=content), finish_reason=finish_reason)],
+    )
+
+
+def _blank_line_after(sent: str) -> str:
+    """Newlines that put a blank line after text already sent; none if nothing visible was sent."""
+    if not sent.strip():
+        return ""
+    return "\n" * max(0, 2 - (len(sent) - len(sent.rstrip("\n"))))
 
 
 class _ContextLengthRetryError(Exception):
@@ -192,16 +257,9 @@ _MAX_TOOL_CALLS_RETRY_PROMPT = (
     "Tools are disabled for the rest of this response. Reply to the user in plain text only, "
     "using the tool results you already have. Do not write tool calls."
 )
-_MAX_TOOL_CALLS_FALLBACK_ANSWER = (
-    "I reached the search limit for this reply before I could write an answer. "
-    "Please narrow the question or ask about one part at a time."
-)
-# Openers of tool calls written as text (Hermes/GLM, Llama, special-token styles).
-_TOOL_CALL_TEXT_OPENERS = ("<tool_call>", "<function=", "<|tool_call")
-_TOOL_CALL_TEXT_BLOCK = re.compile(
-    r"<tool_call>.*?(?:</tool_call>|\Z)|<function=.*?(?:</function>|\Z)|<\|tool_call.*?(?:<\|tool_calls?_end\|>|\Z)",
-    re.DOTALL,
-)
+# Openers of tool calls written as text (GLM/Hermes, Llama, special-token styles), and a bare GLM argument tag.
+_TOOL_CALL_TEXT_OPENERS = ("<tool_call", "<function=", "<|tool_call", "<arg_key")
+_MAX_TOOL_CALL_OPENER_LEN = max(len(opener) for opener in _TOOL_CALL_TEXT_OPENERS)
 
 _GUARDRAIL_BATCH_CHARS = 200
 
@@ -411,6 +469,8 @@ class StreamingResponseOrchestrator:
         self.accumulated_builtin_tool_calls = 0
         # Track total output tokens generated across inference calls
         self.accumulated_builtin_output_tokens = 0
+        # A capped answer that is tool-call text is retried at most once per response
+        self.capped_answer_retried = False
 
     async def _create_refusal_response(self, violation_message: str) -> OpenAIResponseObjectStream:
         """Create a refusal response to replace streaming content."""
@@ -894,6 +954,10 @@ class StreamingResponseOrchestrator:
                 messages = next_turn_messages
                 if not function_tool_calls and not non_function_tool_calls and not has_hallucinated_retries:
                     break
+                if tools_dropped and non_function_tool_calls and not function_tool_calls:
+                    # Past the cap these calls were only skipped; asking again rarely ends in an answer.
+                    logger.info("Exiting inference loop on a server-side tool call past max_tool_calls")
+                    break
 
                 if has_hallucinated_retries:
                     n_hallucinated_retries += 1
@@ -1003,57 +1067,100 @@ class StreamingResponseOrchestrator:
     async def _guard_capped_answer(
         self, completion_result: Any, retry_params: OpenAIChatCompletionRequestWithExtraBody
     ) -> AsyncIterator[Any]:
-        """Stream a capped call's chunks, holding the start back until it is known not to be tool-call text.
+        """Stream a capped call, stopping at tool-call text the model writes as content.
 
-        Text that opens with tool-call markup is discarded and the call retried once; if the retry
-        does the same, its text minus the markup (or a short fallback) is the answer.
+        Reasoning and text stream as they arrive; only a short tail that could still open markup is held.
+        At an opener the attempt is abandoned without draining it and, once per response, retried from
+        scratch with the remaining output budget. If the retry writes markup too, the answer ends there.
         """
-        text = ""
-        last_chunk = None
-        for attempt in range(2):
-            if attempt:
-                logger.warning("Discarding capped answer that starts with tool-call text; retrying once")
-                completion_result = await self._create_chat_completion(retry_params)
-            held: list[Any] = []
-            text = ""
-            is_markup: bool | None = None
-            async for raw_chunk in completion_result:
-                if is_markup is False:
-                    yield raw_chunk
-                    continue
-                held.append(raw_chunk)
-                last_chunk = _unwrap_chunk(raw_chunk)
-                text += "".join(choice.delta.content or "" for choice in last_chunk.choices)
-                if is_markup is None:
-                    has_tool_calls = any(choice.delta.tool_calls for choice in last_chunk.choices)
-                    is_markup = False if has_tool_calls else _starts_with_tool_call_text(text)
-                    if is_markup is False:
-                        for held_chunk in held:
-                            yield held_chunk
-                        held = []
-            if not is_markup:
-                for held_chunk in held:
-                    yield held_chunk
-                return
-            # The discarded text never reaches the stream, but its tokens still count.
-            for held_chunk in held:
-                self._accumulate_chunk_usage(_unwrap_chunk(held_chunk))
+        outcome = {"tool_call_text": False, "retried": False, "retry_failed": False, "retry_skipped": False}
+        stream = completion_result
+        sent = ""
+        separator = ""
+        try:
+            while True:
+                scanner = _ToolCallTextScanner()
+                found = False
+                last: Any = None
+                seen_chunks = seen_chars = 0
+                usage_seen = False
+                async for raw_chunk in stream:
+                    chunk = last = _unwrap_chunk(raw_chunk)
+                    reasoning = (
+                        raw_chunk.reasoning_content
+                        if isinstance(raw_chunk, OpenAIChatCompletionChunkWithReasoning)
+                        else None
+                    )
+                    content = "".join(choice.delta.content or "" for choice in chunk.choices)
+                    usage_seen = usage_seen or chunk.usage is not None
+                    if content or reasoning:
+                        seen_chunks += 1
+                        seen_chars += len(content) + len(reasoning or "")
+                    if not content:
+                        yield raw_chunk
+                        continue
+                    text, found = scanner.feed(content)
+                    if text and separator:
+                        text, separator = separator + text, ""
+                    sent += text
+                    if text == content and not found:
+                        yield raw_chunk
+                        continue
+                    if reasoning:
+                        yield _reasoning_only(chunk, reasoning)
+                    if found:
+                        if text:
+                            yield _with_content(chunk, text, keep_end=False)
+                        # The copy carries no usage, so count it here.
+                        self._accumulate_chunk_usage(chunk)
+                        break
+                    has_end = chunk.usage is not None or any(choice.finish_reason for choice in chunk.choices)
+                    if text or has_end:
+                        yield _with_content(chunk, text or None, keep_end=True)
 
-        answer = _TOOL_CALL_TEXT_BLOCK.sub("", text).strip()
-        if len(answer) < 20 or "<arg_" in answer or "tool_call" in answer:
-            answer = _MAX_TOOL_CALLS_FALLBACK_ANSWER
-        logger.warning("Capped answer was tool-call text twice; returning the remaining text or a fallback")
-        assert last_chunk is not None
-        yield OpenAIChatCompletionChunk(
-            id=last_chunk.id,
-            created=last_chunk.created,
-            model=last_chunk.model,
-            choices=[
-                OpenAIChunkChoice(
-                    index=0, delta=OpenAIChoiceDelta(role="assistant", content=answer), finish_reason="stop"
+                if not found:
+                    tail = scanner.finish()
+                    if tail and last is not None:
+                        yield _synthetic_chunk(last, content=separator + tail)
+                    return
+
+                outcome["tool_call_text"] = True
+                await close_async_stream(stream)
+                if not usage_seen:
+                    # Its usage chunk never arrives; estimate its tokens for the output budget only.
+                    self.accumulated_builtin_output_tokens += max(seen_chunks, -(-seen_chars // 4))
+                if self.capped_answer_retried:
+                    outcome["retry_failed"] = outcome["retried"]
+                    logger.warning(
+                        "Capped answer has tool-call text after its one retry; ending it there",
+                        response_id=self.response_id,
+                    )
+                    return
+                budget = None
+                if self.max_output_tokens is not None:
+                    budget = self.max_output_tokens - self.accumulated_builtin_output_tokens
+                    if budget <= 0:
+                        outcome["retry_skipped"] = True
+                        yield _synthetic_chunk(last, finish_reason="length")
+                        return
+                logger.warning(
+                    "Capped answer has tool-call text; retrying once", response_id=self.response_id, budget=budget
                 )
-            ],
-        )
+                self.capped_answer_retried = outcome["retried"] = True
+                separator = _blank_line_after(sent)
+                params = retry_params.model_copy(update={"max_completion_tokens": budget}) if budget else retry_params
+                stream = await self._create_chat_completion(params)
+        finally:
+            self._record_capped_answer(outcome)
+
+    def _record_capped_answer(self, outcome: dict[str, bool]) -> None:
+        """Record what the capped-answer guard did as span attributes (no text)."""
+        attributes: dict[str, Any] = {
+            "ogx.responses.response_id": self.response_id,
+            "ogx.responses.max_tool_calls.tools_dropped": True,
+            **{f"ogx.responses.capped_answer.{key}": value for key, value in outcome.items()},
+        }
+        tracer.start_span("responses.capped_answer", attributes=attributes).end()
 
     def _is_server_side_tool(self, name: str | None) -> bool:
         """Whether a chat tool name is a server-executed built-in or MCP tool."""

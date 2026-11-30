@@ -17,13 +17,14 @@ from openai.types.chat.chat_completion_chunk import (
 from openai.types.completion_usage import CompletionUsage
 
 from ogx.providers.inline.responses.builtin.responses.streaming import (
-    _MAX_TOOL_CALLS_FALLBACK_ANSWER,
     _MAX_TOOL_CALLS_REACHED_PROMPT,
     _MAX_TOOL_CALLS_RETRY_PROMPT,
+    StreamingResponseOrchestrator,
 )
 from ogx_api import (
     ContextLengthExceededError,
     InternalServerError,
+    OpenAIChatCompletionChunkWithReasoning,
     OpenAISystemMessageParam,
     OpenAIUserMessageParam,
 )
@@ -35,6 +36,7 @@ from ogx_api.openai_responses import (
     OpenAIResponseMessage,
     OpenAIResponseObject,
     OpenAIResponseObjectStreamResponseFailed,
+    OpenAIResponseReasoning,
 )
 from ogx_api.responses.models import CreateResponseRequest
 from ogx_api.tools import ListToolDefsResponse, ToolDef, ToolInvocationResult
@@ -763,46 +765,159 @@ async def test_answer_prompt_absent_below_max_tool_calls(
     assert result.status == "completed"
 
 
+# Synthetic fixtures: shaped like the observed leaks, invented content.
 _TOOL_CALL_TEXT = (
     "<tool_call>web_search\n<arg_key>query</arg_key>\n"
-    "<arg_value>insulin glargine Lantus FDA safety label change 2025 2026</arg_value>\n</tool_call>"
+    "<arg_value>example widget catalogue prices 2026</arg_value>\n</tool_call>"
 )
+_PROSE = "I have prices for the first five widgets. Now let me search for the other five.\n"
+_ANSWER = "Here is the answer."
 
 
-def _search_then_answers(answers):
-    """A model that searches while web_search is offered, then writes each of answers in turn."""
-    calls = {"count": 0}
+class _R:
+    """A reasoning-only chunk."""
 
-    def fake_inference(params):
+    def __init__(self, text):
+        self.text = text
+
+
+class _Mixed:
+    """One chunk carrying both reasoning and content."""
+
+    def __init__(self, reasoning, content):
+        self.reasoning = reasoning
+        self.content = content
+
+
+class _Tool:
+    """A structured tool call chunk."""
+
+    def __init__(self, name):
+        self.name = name
+
+
+def _cc_chunk(content=None, finish=None, usage=None, tool_name=None):
+    delta = ChoiceDelta(role="assistant", content=content)
+    if tool_name:
+        delta.tool_calls = [
+            ChoiceDeltaToolCall(
+                index=0, id=f"call_{tool_name}", function=ChoiceDeltaToolCallFunction(name=tool_name, arguments="{}")
+            )
+        ]
+    return ChatCompletionChunk(
+        id="test_123",
+        choices=[Choice(index=0, delta=delta, finish_reason=finish)],
+        created=1234567890,
+        model="gpt-4o",
+        object="chat.completion.chunk",
+        usage=usage,
+    )
+
+
+def _script_chunks(script):
+    """(chunk, reasoning) pairs for a script: strings stream in 5-char pieces, then a finish chunk with usage."""
+    parts, finish = (script, "stop") if not isinstance(script, tuple) else script
+    for part in parts if isinstance(parts, list) else [parts]:
+        if isinstance(part, str):
+            for start in range(0, len(part), 5):
+                yield _cc_chunk(part[start : start + 5]), None
+        elif isinstance(part, _R):
+            yield _cc_chunk(), part.text
+        elif isinstance(part, _Mixed):
+            yield _cc_chunk(part.content), part.reasoning
+        else:
+            yield _cc_chunk(tool_name=part.name, finish="tool_calls"), None
+    if finish:
+        yield (
+            _cc_chunk(finish=finish, usage=CompletionUsage(prompt_tokens=100, completion_tokens=10, total_tokens=110)),
+            None,
+        )
+
+
+class _Model:
+    """Searches while web_search is offered, then plays each scripted answer in turn.
+
+    A script is a str, a list of parts, or (parts, finish_reason).
+    """
+
+    def __init__(self, answers, reasoning=False, forwarded=None):
+        self.answers = list(answers)
+        self.reasoning = reasoning
+        self.forwarded = forwarded
+        self.read: list[int] = []
+        self.total: list[int] = []
+        self.closed: list[bool] = []
+        self.produced: list[list] = []
+        self.forwarded_at_read: list[list[int]] = []
+        self.streams: list = []
+
+    def _wrap(self, chunk, reasoning):
+        return (
+            OpenAIChatCompletionChunkWithReasoning(chunk=chunk, reasoning_content=reasoning)
+            if self.reasoning
+            else chunk
+        )
+
+    def __call__(self, params):
         if "web_search" in {tool["function"]["name"] for tool in params.tools or []}:
-            return _web_search_until_dropped_stream(params)
-        text = answers[calls["count"]]
-        calls["count"] += 1
+            search = _web_search_until_dropped_stream(params)
+            if not self.reasoning:
+                self.streams.append(search)
+                return search
+
+            async def wrapped():
+                async for chunk in search:
+                    yield self._wrap(chunk, None)
+
+            stream = wrapped()
+            self.streams.append(stream)
+            return stream
+        idx = len(self.read)
+        chunks = [self._wrap(c, r) for c, r in _script_chunks(self.answers[idx])]
+        self.read.append(0)
+        self.total.append(len(chunks))
+        self.closed.append(False)
+        self.produced.append(chunks)
+        self.forwarded_at_read.append([])
 
         async def stream():
-            for start in range(0, len(text), 5):
-                yield ChatCompletionChunk(
-                    id="test_123",
-                    choices=[Choice(index=0, delta=ChoiceDelta(role="assistant", content=text[start : start + 5]))],
-                    created=1234567890,
-                    model="gpt-4o",
-                    object="chat.completion.chunk",
-                )
-            yield ChatCompletionChunk(
-                id="test_123",
-                choices=[Choice(index=0, delta=ChoiceDelta(), finish_reason="stop")],
-                created=1234567890,
-                model="gpt-4o",
-                object="chat.completion.chunk",
-                usage=CompletionUsage(prompt_tokens=100, completion_tokens=10, total_tokens=110),
-            )
+            try:
+                for chunk in chunks:
+                    if self.forwarded is not None:
+                        self.forwarded_at_read[idx].append(len(self.forwarded))
+                    self.read[idx] += 1
+                    yield chunk
+            except GeneratorExit:
+                self.closed[idx] = True
+                raise
 
-        return stream()
-
-    return fake_inference
+        result = stream()
+        self.streams.append(result)
+        return result
 
 
-async def _create_capped(openai_responses_impl, stream, max_tool_calls=1):
+@pytest.fixture
+def forwarded_chunks():
+    """Every chunk the guard hands to the chunk processor, in order; plus the iterators it was given."""
+    original = StreamingResponseOrchestrator._process_streaming_chunks
+    seen: dict[str, list] = {"chunks": [], "inputs": []}
+
+    async def spy(self, completion_result, output_messages):
+        seen["inputs"].append(completion_result)
+
+        async def tap():
+            async for chunk in completion_result:
+                seen["chunks"].append(chunk)
+                yield chunk
+
+        async for item in original(self, tap(), output_messages):
+            yield item
+
+    with patch.object(StreamingResponseOrchestrator, "_process_streaming_chunks", spy):
+        yield seen
+
+
+async def _create(openai_responses_impl, stream, max_tool_calls=1, **kwargs):
     result = await openai_responses_impl.create_openai_response(
         CreateResponseRequest(
             input="Test input",
@@ -811,12 +926,12 @@ async def _create_capped(openai_responses_impl, stream, max_tool_calls=1):
             max_tool_calls=max_tool_calls,
             store=True,
             stream=stream,
+            **kwargs,
         )
     )
     if not stream:
-        return result, [result]
+        return result, []
     events = [event async for event in result]
-    assert events[-1].type == "response.completed"
     return events[-1].response, events
 
 
@@ -824,112 +939,332 @@ def _streamed_text(events):
     return "".join(event.delta for event in events if getattr(event, "type", None) == "response.output_text.delta")
 
 
+def _answer_text(response):
+    return "".join(
+        part.text
+        for item in response.output
+        if isinstance(item, OpenAIResponseMessage)
+        for part in item.content
+        if hasattr(part, "text")
+    )
+
+
+def _assert_consistent(response, events, stream):
+    """Joined deltas equal the content_part.done and output_item.done text."""
+    text = _answer_text(response)
+    if not stream:
+        return text
+    assert _streamed_text(events) == text
+    for event in events:
+        if event.type == "response.content_part.done" and event.content_index == 0:
+            assert event.part.text == text
+        if event.type == "response.output_item.done" and isinstance(event.item, OpenAIResponseMessage):
+            assert event.item.content[0].text == text
+    return text
+
+
+_MARKUP = ("<tool_call", "tool_call>", "<arg_key", "<arg_value", "<|tool_call", "<function=", "<tool_c")
+
+
+def _assert_no_markup(response, events, mock_responses_store):
+    stored = [
+        *(c.kwargs["response_object"] for c in mock_responses_store.upsert_response_object.call_args_list),
+    ]
+    for item in [response, *events, *stored]:
+        dumped = item.model_dump_json()
+        assert not any(m in dumped for m in _MARKUP), dumped
+    for call in mock_responses_store.upsert_response_object.call_args_list:
+        for message in call.kwargs["messages"]:
+            assert not any(m in str(getattr(message, "content", "")) for m in _MARKUP)
+
+
+def _answer_calls(mock_inference_api, reasoning=False):
+    method = (
+        mock_inference_api.openai_chat_completions_with_reasoning
+        if reasoning
+        else mock_inference_api.openai_chat_completion
+    )
+    return [c.args[0] for c in method.call_args_list if not c.args[0].tools]
+
+
 @pytest.mark.parametrize("stream", [False, True])
-async def test_max_tool_calls_retries_tool_call_text(
+async def test_capped_answer_retries_tool_call_text_at_start(
     openai_responses_impl, mock_inference_api, mock_responses_store, web_search_tool, stream
 ):
-    """A capped answer that opens with tool-call text is discarded and retried once; its tokens still count."""
-    mock_inference_api.openai_chat_completion.side_effect = _search_then_answers(
-        ["\n " + _TOOL_CALL_TEXT, "Here is the answer."]
-    )
+    """A capped answer that opens with tool-call text is abandoned and retried once, from scratch."""
+    model = _Model(["\n " + _TOOL_CALL_TEXT, _ANSWER])
+    mock_inference_api.openai_chat_completion.side_effect = model
 
-    response, events = await _create_capped(openai_responses_impl, stream)
+    response, events = await _create(openai_responses_impl, stream)
 
-    calls = mock_inference_api.openai_chat_completion.call_args_list
-    assert len(calls) == 3
-    assert calls[2].args[0].tools is None
-    assert calls[2].args[0].messages[-1].content == _MAX_TOOL_CALLS_RETRY_PROMPT
-    assert response.output[-1].content[0].text == "Here is the answer."
+    calls = _answer_calls(mock_inference_api)
+    assert len(calls) == 2
+    assert calls[1].messages[-1].content == _MAX_TOOL_CALLS_RETRY_PROMPT
+    assert response.status == "completed"
+    assert _assert_consistent(response, events, stream) == _ANSWER
     assert len([item for item in response.output if isinstance(item, OpenAIResponseMessage)]) == 1
-    assert response.usage.input_tokens == 200
-    assert response.usage.output_tokens == 20
-    if stream:
-        assert _streamed_text(events) == "Here is the answer."
-    for item in [
-        *events,
-        *(c.kwargs["response_object"] for c in mock_responses_store.upsert_response_object.call_args_list),
-    ]:
-        assert "tool_call>" not in item.model_dump_json()
-    for call in mock_responses_store.upsert_response_object.call_args_list:
-        assert all("tool_call>" not in str(getattr(m, "content", "")) for m in call.kwargs["messages"])
+    _assert_no_markup(response, events, mock_responses_store)
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize(
-    ("retry_text", "expected"),
-    [
-        (
-            _TOOL_CALL_TEXT + "\n<tool_call>web_open\nurl=https://example.com</arg_value>",
-            _MAX_TOOL_CALLS_FALLBACK_ANSWER,
-        ),
-        (
-            _TOOL_CALL_TEXT + "\n\nThe Lantus label was last updated in 2025.",
-            "The Lantus label was last updated in 2025.",
-        ),
-    ],
-)
-async def test_max_tool_calls_tool_call_text_twice(
-    openai_responses_impl, mock_inference_api, web_search_tool, stream, retry_text, expected
+async def test_capped_answer_cuts_tool_call_text_after_prose(
+    openai_responses_impl, mock_inference_api, mock_responses_store, web_search_tool, stream
 ):
-    """When the retry also opens with tool-call text, only its plain text (or a fallback) reaches the client."""
-    mock_inference_api.openai_chat_completion.side_effect = _search_then_answers(
-        ["<|tool_call|>web_search", retry_text]
-    )
+    """Prose then tool-call text: the prose stays, the attempt is abandoned without draining, the retry follows."""
+    model = _Model([_PROSE + _TOOL_CALL_TEXT + "\nMore text the model would have written.", _ANSWER])
+    mock_inference_api.openai_chat_completion.side_effect = model
 
-    response, events = await _create_capped(openai_responses_impl, stream)
+    response, events = await _create(openai_responses_impl, stream)
 
-    assert len(mock_inference_api.openai_chat_completion.call_args_list) == 3
-    assert response.output[-1].content[0].text == expected
-    assert response.usage.output_tokens == 20
-    if stream:
-        assert _streamed_text(events) == expected
-    assert all("<tool_call" not in e.model_dump_json() and "<|tool_call" not in e.model_dump_json() for e in events)
+    assert len(_answer_calls(mock_inference_api)) == 2
+    assert response.status == "completed"
+    # The prose ends in one newline, so one more makes the blank line.
+    assert _assert_consistent(response, events, stream) == _PROSE + "\n" + _ANSWER
+    assert model.closed[0] and model.read[0] < model.total[0]
+    # The abandoned attempt's usage chunk never arrives; only the retry's is reported.
+    assert response.usage.output_tokens == 10
+    _assert_no_markup(response, events, mock_responses_store)
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_max_tool_calls_plain_answer_streams_unchanged(
+async def test_capped_answer_separates_retry_from_prose_without_newline(
     openai_responses_impl, mock_inference_api, web_search_tool, stream
 ):
-    """A capped answer that is plain text, including one opening with '<', is streamed as is without a retry."""
-    answer = "<b>Insulin</b> glargine: no 2025 label change was found."
-    mock_inference_api.openai_chat_completion.side_effect = _search_then_answers([answer])
+    prose = "Let me look up the rest."
+    mock_inference_api.openai_chat_completion.side_effect = _Model([prose + _TOOL_CALL_TEXT, _ANSWER])
 
-    response, events = await _create_capped(openai_responses_impl, stream)
+    response, events = await _create(openai_responses_impl, stream)
 
-    assert len(mock_inference_api.openai_chat_completion.call_args_list) == 2
-    assert response.output[-1].content[0].text == answer
+    assert _assert_consistent(response, events, stream) == prose + "\n\n" + _ANSWER
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("first", [_TOOL_CALL_TEXT, _PROSE + _TOOL_CALL_TEXT])
+async def test_capped_answer_failed_retry_ends_without_answer_text(
+    openai_responses_impl, mock_inference_api, mock_responses_store, web_search_tool, stream, first
+):
+    """A retry that also writes tool-call text is cut there; no fallback text is added."""
+    retry = "<|tool_call|>web_search" if first == _TOOL_CALL_TEXT else _TOOL_CALL_TEXT + "\n\nText after the call."
+    mock_inference_api.openai_chat_completion.side_effect = _Model([first, retry])
+
+    response, events = await _create(openai_responses_impl, stream)
+
+    assert len(_answer_calls(mock_inference_api)) == 2
+    assert response.status == "completed"
+    assert _assert_consistent(response, events, stream) == ("" if first == _TOOL_CALL_TEXT else _PROSE)
+    _assert_no_markup(response, events, mock_responses_store)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_capped_answer_lone_angle_brackets_stream_unchanged(
+    openai_responses_impl, mock_inference_api, web_search_tool, stream
+):
+    """'<' that cannot open tool-call markup is released on the next character; no retry."""
+    answer = "<b>Widget</b> sizes: <5 cm fits, < 2 kg ships free, <function list> is not markup."
+    model = _Model([answer])
+    mock_inference_api.openai_chat_completion.side_effect = model
+
+    response, events = await _create(openai_responses_impl, stream)
+
+    assert len(_answer_calls(mock_inference_api)) == 1
+    assert _assert_consistent(response, events, stream) == answer
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_capped_answer_plain_chunks_forwarded_as_is(
+    openai_responses_impl, mock_inference_api, web_search_tool, forwarded_chunks, stream
+):
+    """With nothing to hold, a capped call's chunks reach the processor unchanged, one for one."""
+    model = _Model(["Plain answer with no markup at all."])
+    mock_inference_api.openai_chat_completion.side_effect = model
+
+    response, events = await _create(openai_responses_impl, stream)
+
+    capped = forwarded_chunks["chunks"][-len(model.produced[0]) :]
+    assert all(a is b for a, b in zip(capped, model.produced[0], strict=True))
     if stream:
-        deltas = [e.delta for e in events if getattr(e, "type", None) == "response.output_text.delta"]
-        # Decided on the first chunk, so the text streams in the model's own pieces.
-        assert deltas[0] == answer[:5]
-        assert "".join(deltas) == answer
+        deltas = [e.delta for e in events if e.type == "response.output_text.delta"]
+        assert deltas[0] == "Plain"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_capped_answer_partial_opener_at_length_cut_never_leaks(
+    openai_responses_impl, mock_inference_api, mock_responses_store, web_search_tool, stream
+):
+    """A reply cut off mid-opener drops the partial opener and still ends incomplete."""
+    mock_inference_api.openai_chat_completion.side_effect = _Model([(["Partial answer <tool_c"], "length")])
+
+    response, events = await _create(openai_responses_impl, stream)
+
+    assert len(_answer_calls(mock_inference_api)) == 1
+    assert response.status == "incomplete"
+    assert response.incomplete_details.reason == "max_output_tokens"
+    assert _assert_consistent(response, events, stream) == "Partial answer "
+    _assert_no_markup(response, events, mock_responses_store)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_capped_answer_retry_finish_reason_is_forwarded(
+    openai_responses_impl, mock_inference_api, web_search_tool, stream
+):
+    """A retry cut off by length makes the reply incomplete, not completed."""
+    mock_inference_api.openai_chat_completion.side_effect = _Model([_TOOL_CALL_TEXT, ([_ANSWER], "length")])
+
+    response, events = await _create(openai_responses_impl, stream)
+
+    assert response.status == "incomplete"
+    assert response.incomplete_details.reason == "max_output_tokens"
+    assert _assert_consistent(response, events, stream) == _ANSWER
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_capped_answer_reasoning_streams_and_mixed_chunk_split(
+    openai_responses_impl, mock_inference_api, mock_responses_store, web_search_tool, forwarded_chunks, stream
+):
+    """Reasoning is forwarded as it arrives, even while content is held; a mixed chunk is split."""
+    model = _Model(
+        [
+            [_R("thinking one"), "Answer <tool_c", _R("thinking two"), _Mixed("thinking three", "all>web_search")],
+            [_R("retry thinking"), _ANSWER],
+        ],
+        reasoning=True,
+        forwarded=forwarded_chunks["chunks"],
+    )
+    mock_inference_api.openai_chat_completions_with_reasoning.side_effect = model
+
+    response, events = await _create(openai_responses_impl, stream, reasoning=OpenAIResponseReasoning(effort="low"))
+
+    assert response.status == "completed"
+    assert _assert_consistent(response, events, stream) == "Answer \n\n" + _ANSWER
+    _assert_no_markup(response, events, mock_responses_store)
+    reasoning_seen = [
+        c.reasoning_content
+        for c in forwarded_chunks["chunks"]
+        if isinstance(c, OpenAIChatCompletionChunkWithReasoning) and c.reasoning_content
+    ]
+    assert reasoning_seen == ["thinking one", "thinking two", "thinking three", "retry thinking"]
+    # "thinking two" arrives while "<tool_c" is held and is forwarded before the next chunk is read.
+    i = next(k for k, c in enumerate(model.produced[0]) if c.reasoning_content == "thinking two")
+    reads = model.forwarded_at_read[0]
+    assert reads[i] == reads[i - 1]
+    assert reads[i + 1] == reads[i] + 1
+    forwarded_mixed = [
+        c
+        for c in forwarded_chunks["chunks"]
+        if isinstance(c, OpenAIChatCompletionChunkWithReasoning) and c.reasoning_content == "thinking three"
+    ]
+    assert all(not ch.delta.content for c in forwarded_mixed for ch in c.chunk.choices)
+
+
+async def test_capped_answer_retry_uses_remaining_output_budget(
+    openai_responses_impl, mock_inference_api, web_search_tool
+):
+    mock_inference_api.openai_chat_completion.side_effect = _Model([_PROSE + _TOOL_CALL_TEXT, _ANSWER])
+
+    response, _ = await _create(openai_responses_impl, False, max_output_tokens=200)
+
+    calls = _answer_calls(mock_inference_api)
+    assert len(calls) == 2
+    assert calls[0].max_completion_tokens == 200
+    # Attempt 1's tokens (estimated from its text when its usage never arrives) come off the budget.
+    assert 0 < calls[1].max_completion_tokens < 200
+    assert response.status == "completed"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_capped_answer_no_retry_when_budget_spent(
+    openai_responses_impl, mock_inference_api, mock_responses_store, web_search_tool, stream
+):
+    mock_inference_api.openai_chat_completion.side_effect = _Model([_PROSE + _TOOL_CALL_TEXT, _ANSWER])
+
+    response, events = await _create(openai_responses_impl, stream, max_output_tokens=16)
+
+    assert len(_answer_calls(mock_inference_api)) == 1
+    assert response.status == "incomplete"
+    assert response.incomplete_details.reason == "max_output_tokens"
+    assert _assert_consistent(response, events, stream) == _PROSE
+    _assert_no_markup(response, events, mock_responses_store)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_capped_answer_one_retry_per_response(
+    openai_responses_impl, mock_inference_api, mock_responses_store, web_search_tool, stream
+):
+    """A second capped call in the same response that writes tool-call text is cut, not retried."""
+    model = _Model([_TOOL_CALL_TEXT, ([_Tool("not_a_tool")], None), _PROSE + _TOOL_CALL_TEXT, _ANSWER])
+    mock_inference_api.openai_chat_completion.side_effect = model
+
+    response, events = await _create(openai_responses_impl, stream)
+
+    assert len(_answer_calls(mock_inference_api)) == 3
+    assert _answer_text(response) == _PROSE
+    _assert_no_markup(response, events, mock_responses_store)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_capped_structured_server_tool_call_ends_loop(
+    openai_responses_impl, mock_inference_api, web_search_tool, stream
+):
+    """After the cap, a structured call to a dropped server-side tool ends the loop instead of re-asking."""
+    model = _Model([([_Tool("web_search")], None)] * 12)
+    mock_inference_api.openai_chat_completion.side_effect = model
+
+    response, events = await _create(openai_responses_impl, stream)
+
+    assert len(_answer_calls(mock_inference_api)) == 1
+    assert web_search_tool.invoke_tool.call_count == 1
+    assert response.status == "completed"
 
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("max_tool_calls", [None, 2])
 async def test_tool_call_text_not_retried_below_max_tool_calls(
-    openai_responses_impl, mock_inference_api, web_search_tool, stream, max_tool_calls
+    openai_responses_impl, mock_inference_api, web_search_tool, forwarded_chunks, stream, max_tool_calls
 ):
-    """Calls that still offer the capped tools are neither held back nor retried."""
+    """Calls that still offer the capped tools are passed through untouched: no guard, no retry."""
     n_calls = {"count": 0}
-    answer_stream = _search_then_answers([_TOOL_CALL_TEXT])
+    model = _Model([_PROSE + _TOOL_CALL_TEXT])
 
     def search_once(params):
         n_calls["count"] += 1
         if n_calls["count"] == 1:
             return _web_search_until_dropped_stream(params)
-        return answer_stream(params.model_copy(update={"tools": None}))
+        return model(params.model_copy(update={"tools": None}))
 
     mock_inference_api.openai_chat_completion.side_effect = search_once
 
-    response, events = await _create_capped(openai_responses_impl, stream, max_tool_calls=max_tool_calls)
+    response, events = await _create(openai_responses_impl, stream, max_tool_calls=max_tool_calls)
 
     calls = mock_inference_api.openai_chat_completion.call_args_list
     assert len(calls) == 2
     assert _offered_tool_names(calls[1]) == ["web_search"]
-    assert response.output[-1].content[0].text == _TOOL_CALL_TEXT
-    if stream:
-        assert _streamed_text(events) == _TOOL_CALL_TEXT
+    assert forwarded_chunks["inputs"][1] is model.streams[0]
+    assert _assert_consistent(response, events, stream) == _PROSE + _TOOL_CALL_TEXT
+
+
+@pytest.mark.parametrize(
+    ("answers", "expected"),
+    [
+        (["Plain answer."], {"retried": False, "tool_call_text": False, "retry_failed": False}),
+        ([_PROSE + _TOOL_CALL_TEXT, _ANSWER], {"retried": True, "tool_call_text": True, "retry_failed": False}),
+        ([_TOOL_CALL_TEXT, _TOOL_CALL_TEXT], {"retried": True, "tool_call_text": True, "retry_failed": True}),
+    ],
+)
+async def test_capped_answer_span_attributes(
+    openai_responses_impl, mock_inference_api, web_search_tool, answers, expected
+):
+    """Each capped call records what the guard did as span attributes, with no text."""
+    mock_inference_api.openai_chat_completion.side_effect = _Model(answers)
+
+    with patch("ogx.providers.inline.responses.builtin.responses.streaming.tracer") as tracer:
+        await _create(openai_responses_impl, False)
+
+    tracer.start_span.assert_called_once()
+    attributes = tracer.start_span.call_args.kwargs["attributes"]
+    assert attributes["ogx.responses.max_tool_calls.tools_dropped"] is True
+    for key, value in expected.items():
+        assert attributes[f"ogx.responses.capped_answer.{key}"] is value
+    assert all(isinstance(v, bool | int) or k.endswith("response_id") for k, v in attributes.items())
 
 
 @patch("ogx.providers.utils.tools.mcp.validate_mcp_endpoint")

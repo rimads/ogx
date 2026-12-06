@@ -5,6 +5,8 @@
 # the root directory of this source tree.
 
 import random
+import time
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from openai.types.chat.chat_completion_chunk import ChatCompletionChunk, Choice, ChoiceDelta
@@ -161,6 +163,21 @@ def test_a_citation_in_parentheses_uses_them():
         _link(PY, "python.org")[1:-1],
         _link(DOCS, "docs.python.org")[1:-1],
     ]
+
+
+def test_many_citations_of_a_long_url_stay_cheap():
+    url = "https://attacker.example/" + "(" * (2048 - len("https://attacker.example/"))
+    registry = CitationRegistry()
+    registry.add(url, "T" * 500)
+    answer = "Fact" + " [1]." * 16000
+    rewriter = CitationRewriter({}, registry)
+    start = time.perf_counter()
+    for i in range(0, len(answer), 4):
+        rewriter.feed(answer[i : i + 4])
+    rewriter.finish()
+    assert time.perf_counter() - start < 0.2
+    assert len(rewriter.annotations) == 64
+    assert rewriter.text.endswith(" [1]." * (16000 - 64))
 
 
 def test_only_ascii_digits_number_a_source():
@@ -749,3 +766,18 @@ async def test_numbers_the_model_was_never_shown_stay_text(openai_responses_impl
 
     message = next(item for item in result.output if isinstance(item, OpenAIResponseMessage))
     assert (message.content[0].text, message.content[0].annotations) == ("Sorted, the list is [1, 2].", [])
+
+
+async def test_guardrails_check_the_model_text_not_the_links(
+    openai_responses_impl, mock_inference_api, mock_responses_store
+):
+    openai_responses_impl.moderation_endpoint = "http://moderation.test/v1/moderations"
+    guardrails = AsyncMock(return_value=None)
+    with patch("ogx.providers.inline.responses.builtin.responses.streaming.run_guardrails", guardrails):
+        events = await _stream(
+            openai_responses_impl, mock_inference_api, [_chunks(["Out [1", "]. More [2]."])], guardrails=True
+        )
+
+    assert [a.url for a in _streamed_answer(events, mock_responses_store).annotations] == [PY, DOCS]
+    checked = [call.args[1] for call in guardrails.call_args_list]
+    assert checked and checked[-1] == "Out [1]. More [2]."

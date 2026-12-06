@@ -35,6 +35,8 @@ CITATION_INSTRUCTION = (
 )
 
 _MAX_URL_CHARS = 2048
+# Past this many links an answer keeps its markers as text, so a long URL cited many times stays cheap.
+_MAX_LINKS = 64
 _MAX_TITLE_CHARS = 200
 # Percent-encoded in an inserted link destination, so it cannot end early, escape a character, split a table cell,
 # close a code span, or leave an HTML attribute it was put in. Other characters stay for the renderer to encode.
@@ -138,10 +140,19 @@ def sanitize_title(title: object, url: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class WebSource:
-    """A web_search result: its URL as the tool returned it, and a sanitised title."""
+    """A web_search result: its URL as the tool returned it, a sanitised title, and the label and escaped target
+    of the link that cites it."""
 
     url: str
     title: str
+    label: str
+    target: str
+
+    @classmethod
+    def of(cls, url: str, title: object) -> "WebSource":
+        # An escaped "&" cannot start a character reference.
+        target = _LINK_ESCAPED.sub(lambda c: f"%{ord(c[0]):02X}", url).replace("&", "\\&")
+        return cls(url, sanitize_title(title, url), link_label(url), target)
 
 
 class CitationRegistry:
@@ -173,9 +184,9 @@ class CitationRegistry:
             number = self.numbers[checked] = self.shown = self.shown + 1
         if listed:
             self.listed.add(number)
-        if number in self.sources and self.sources[number].title != link_label(checked):
+        if number in self.sources and self.sources[number].title != self.sources[number].label:
             return number  # the first real title stays; a domain fallback gives way to one
-        self.sources[number] = WebSource(checked, sanitize_title(title, checked))
+        self.sources[number] = WebSource.of(checked, title)
         return number
 
     def mark_listed(self, messages: Iterable[object]) -> None:
@@ -254,6 +265,7 @@ class CitationRewriter:
         self._tail = ""
         self._link_end = -1
         self._last_visible = ""
+        self._links = 0
 
     @property
     def text(self) -> str:
@@ -326,7 +338,7 @@ class CitationRewriter:
         numbers = [int(n) for n in match["numbers"].split(",")]
         sources = [s for n in numbers if self._sources and (s := self._sources.cited(n))]
         cites = self._cites(match)
-        if cites is False or len(sources) < len(numbers):
+        if cites is False or len(sources) < len(numbers) or self._links + len(sources) > _MAX_LINKS:
             self._text_end = self._offset + match.end()
             self._emit(match[0])
             return
@@ -336,9 +348,7 @@ class CitationRewriter:
                     self._emit(", ")
             elif k or (self._out and not self._out[-1][-1].isspace()):
                 self._emit(" ")
-            # An escaped "&" cannot start a character reference.
-            target = _LINK_ESCAPED.sub(lambda c: f"%{ord(c[0]):02X}", source.url).replace("&", "\\&")
-            link = f"[{link_label(source.url)}]({target})"
+            link = f"[{source.label}]({source.target})"
             if cites:
                 link = f"({link})"
             self.annotations.append(
@@ -351,6 +361,7 @@ class CitationRewriter:
             )
             self._emit(link)
             self._link_end = self._out_len
+            self._links += 1
 
     def _file(self, match: re.Match[str]) -> None:
         file_id = match["pipe"] or match["bracket"] or match["round"]

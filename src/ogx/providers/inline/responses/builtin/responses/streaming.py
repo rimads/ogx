@@ -1699,7 +1699,7 @@ class StreamingResponseOrchestrator:
                 guardrail_check_due = True
 
             if self.enable_guardrails and guardrail_check_due:
-                accumulated_text = citations.text + "".join(reasoning_text_accumulated)
+                accumulated_text = "".join(chat_response_content + reasoning_text_accumulated)
                 violation_message = await run_guardrails(
                     self.moderation_endpoint,
                     accumulated_text,
@@ -1715,7 +1715,7 @@ class StreamingResponseOrchestrator:
                 pending_guardrail_events.clear()
                 chars_since_last_check = 0
 
-        # The held tail is text the client will see, so it goes through the final check too. An empty answer still
+        # The model's text is checked, not the rewritten one, whose links can be much longer. An empty answer still
         # gets the file fallback.
         step = citations.finish()
         if content_part_emitted:
@@ -1726,7 +1726,7 @@ class StreamingResponseOrchestrator:
 
         # Final guardrail check on remaining buffered content
         if self.enable_guardrails and pending_guardrail_events:
-            accumulated_text = citations.text + "".join(reasoning_text_accumulated)
+            accumulated_text = "".join(chat_response_content + reasoning_text_accumulated)
             violation_message = await run_guardrails(
                 self.moderation_endpoint,
                 accumulated_text,

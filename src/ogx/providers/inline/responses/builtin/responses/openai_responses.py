@@ -95,7 +95,7 @@ from ogx_api.inference import OpenAIChatCompletionRequestWithExtraBody, ServiceT
 from .citations import CitationRegistry
 from .memory import resolve_memory_context, resolve_memory_owner_id, write_conversation_memory
 from .streaming import StreamingResponseOrchestrator
-from .tool_executor import ToolExecutor
+from .tool_executor import ToolExecutor, show_replayed_web_calls
 from .types import ChatCompletionContext, ToolContext
 from .utils import (
     APPROX_CHARS_PER_TOKEN,
@@ -1391,6 +1391,8 @@ class OpenAIResponsesImpl:
         response_format = await convert_response_text_to_chat_response_format(text)
 
         if citations:
+            # After compaction, which converts the history again.
+            show_replayed_web_calls(all_input, messages, citations)
             citations.mark_listed(messages)
 
         ctx = ChatCompletionContext(

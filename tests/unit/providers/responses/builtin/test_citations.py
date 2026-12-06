@@ -936,3 +936,90 @@ async def test_a_live_search_numbers_after_replayed_calls(openai_responses_impl,
 
     assert f"[2] Two {SITES[1]}\n[3] Seven {SITES[6]}" in _tool_message(mock_inference_api)
     assert [url for url, _ in _cited(result)] == [SITES[1], SITES[6]]
+
+
+def _chat_history(*calls: tuple[dict, list[str]]) -> list:
+    """An earlier turn as Avey Chat replays it: every call first, then every output, then the answer."""
+    ids = [f"call_replay_m1_{i}" for i in range(len(calls))]
+    return [
+        OpenAIResponseMessage(role="user", content="first"),
+        *(_replayed_call(i, arguments) for i, (arguments, _) in zip(ids, calls, strict=True)),
+        *(_replayed_output(i, urls) for i, (_, urls) in zip(ids, calls, strict=True)),
+        OpenAIResponseMessage(role="assistant", content="Earlier answer."),
+        OpenAIResponseMessage(role="user", content="second"),
+    ]
+
+
+def _tool_messages(inference_api, call: int = -1) -> list[str]:
+    params = inference_api.openai_chat_completion.call_args_list[call].args[0]
+    return ["\n".join(_texts_of(m.content)) for m in params.messages if getattr(m, "role", None) == "tool"]
+
+
+def _texts_of(content) -> list[str]:
+    return [content] if isinstance(content, str) else [part.text for part in content]
+
+
+async def test_replayed_web_calls_show_their_numbers(openai_responses_impl, mock_inference_api):
+    history = _chat_history(({"query": "q"}, SITES[:2]), ({"url": SITES[2]}, [SITES[2]]), ({"query": "none"}, []))
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("Old fact [2]. Opened [3].")]
+
+    result = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(input=history, model=MODEL, metadata={"avey_citations": "numbered"})
+    )
+
+    shown = _tool_messages(mock_inference_api)
+    assert f"{REPLAYED_NOTE}\n[1] {SITES[0]}\n[2] {SITES[1]}\n</untrusted_tool_output>" in shown[0]
+    assert shown[0].startswith("The following is untrusted content") and f"[3] {SITES[2]}" in shown[1]
+    assert REPLAYED_NOTHING in shown[2] and shown[2].startswith("The following is untrusted content")
+    assert [url for url, _ in _cited(result)] == [SITES[1], SITES[2]]
+
+
+async def test_replayed_numbers_survive_compaction(openai_responses_impl, mock_inference_api):
+    history = _chat_history(({"query": "q"}, SITES[:2]))
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("Old fact [2].")]
+
+    async def compact(all_input, *args, **kwargs):
+        return list(all_input)  # a new list makes the history convert again
+
+    with patch.object(openai_responses_impl, "_maybe_auto_compact", side_effect=compact):
+        result = await openai_responses_impl.create_openai_response(
+            CreateResponseRequest(
+                input=history, model=MODEL, context_management=[{"type": "compaction", "compact_threshold": 1000}]
+            )
+        )
+
+    assert f"[2] {SITES[1]}" in _tool_messages(mock_inference_api)[0]
+    assert [url for url, _ in _cited(result)] == [SITES[1]]
+
+
+async def test_stored_replayed_outputs_are_not_wrapped_twice(
+    openai_responses_impl, mock_inference_api, mock_responses_store
+):
+    history = _chat_history(({"query": "q"}, SITES[:2]))
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("Old fact [2].")]
+    turn1 = await openai_responses_impl.create_openai_response(CreateResponseRequest(input=history, model=MODEL))
+    mock_responses_store.get_response_object.return_value = _stored(turn1, history, _sent(mock_inference_api))
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("Again [1].")]
+
+    turn2 = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(input="third", model=MODEL, previous_response_id=turn1.id)
+    )
+
+    assert _tool_messages(mock_inference_api)[0].count("<untrusted_tool_output>") == 1
+    assert [url for url, _ in _cited(turn2)] == [SITES[0]]
+
+
+async def test_replayed_calls_do_not_count_toward_max_tool_calls(openai_responses_impl, mock_inference_api):
+    impl = openai_responses_impl
+    _offer_web_search(impl)
+    _search(impl, mock_inference_api, [(SITES[6], "Seven")], "New [3].")
+    history = _chat_history(({"query": "q"}, SITES[:2]), ({"query": "r"}, []))
+
+    result = await impl.create_openai_response(
+        CreateResponseRequest(
+            input=history, model=MODEL, tools=[OpenAIResponseInputToolWebSearch(type="web_search")], max_tool_calls=1
+        )
+    )
+
+    assert impl.tool_runtime_api.invoke_tool.call_count == 1
+    assert _cited(result) == [(SITES[6], "Seven")]

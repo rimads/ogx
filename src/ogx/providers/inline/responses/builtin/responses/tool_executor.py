@@ -21,6 +21,8 @@ from ogx_api import (
     OpenAIChatCompletionContentPartTextParam,
     OpenAIChatCompletionToolCall,
     OpenAIImageURL,
+    OpenAIMessageParam,
+    OpenAIResponseInput,
     OpenAIResponseInputToolFileSearch,
     OpenAIResponseInputToolMCP,
     OpenAIResponseInputToolWebSearch,
@@ -35,6 +37,7 @@ from ogx_api import (
     OpenAIResponseObjectStreamResponseWebSearchCallSearching,
     OpenAIResponseOutputMessageFileSearchToolCall,
     OpenAIResponseOutputMessageFileSearchToolCallResults,
+    OpenAIResponseOutputMessageFunctionToolCall,
     OpenAIResponseOutputMessageWebSearchToolCall,
     OpenAISearchVectorStoreRequest,
     OpenAIToolMessageParam,
@@ -49,7 +52,7 @@ from ogx_api import (
     WebSearchSource,
 )
 
-from .citations import CITATION_INSTRUCTION, CitationRegistry
+from .citations import CITATION_INSTRUCTION, REPLAYED_WEB_CALLS, CitationRegistry
 from .types import ChatCompletionContext, ToolExecutionResult
 
 logger = get_logger(name=__name__, category="agents::builtin")
@@ -116,6 +119,33 @@ def _wrap_untrusted_tool_output(msg_content: str | list[Any]) -> str | list[Any]
         else:
             wrapped.append(part)
     return wrapped
+
+
+def show_replayed_web_calls(
+    items: str | list[OpenAIResponseInput], messages: list[OpenAIMessageParam], citations: CitationRegistry
+) -> None:
+    """Show the model the outputs of web calls a client replays like live ones: each page under its number, and
+    wrapped as untrusted. Outputs wrapped already, as in stored messages, are left alone."""
+    if isinstance(items, str):
+        return
+    web_calls = {
+        item.call_id
+        for item in items
+        if isinstance(item, OpenAIResponseOutputMessageFunctionToolCall) and item.name in REPLAYED_WEB_CALLS
+    }
+    for i, message in enumerate(messages):
+        if not isinstance(message, OpenAIToolMessageParam) or message.tool_call_id not in web_calls:
+            continue
+        content = message.content
+        if isinstance(content, str):
+            if content.startswith(_UNTRUSTED_TOOL_OUTPUT_HEADER):
+                continue
+            shown: str | list[Any] = citations.number_replayed(content)
+        else:
+            if any(part.text.startswith(_UNTRUSTED_TOOL_OUTPUT_HEADER) for part in content):
+                continue
+            shown = [part.model_copy(update={"text": citations.number_replayed(part.text)}) for part in content]
+        messages[i] = message.model_copy(update={"content": _wrap_untrusted_tool_output(shown)})
 
 
 class ToolExecutor:

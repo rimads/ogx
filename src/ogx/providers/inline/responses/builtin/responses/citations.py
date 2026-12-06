@@ -223,6 +223,15 @@ class CitationRegistry:
                     if (source := self.sources.get(number)) and source.url == line["url"]:
                         self.listed.add(number)
 
+    def number_replayed(self, text: str) -> str:
+        """text with each "- <url>" line of a numbered source as "[n] <url>"."""
+
+        def numbered(line: re.Match[str]) -> str:
+            number = self.numbers.get(line["url"])
+            return f"[{number}] {line['url']}" if number else line[0]
+
+        return _REPLAYED_URL_LINE.sub(numbered, text)
+
     def cited(self, number: int) -> WebSource | None:
         return self.sources.get(number) if number in self.listed else None
 

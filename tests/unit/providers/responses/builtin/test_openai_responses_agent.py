@@ -1310,30 +1310,36 @@ async def test_max_tool_calls_stops_offering_mcp_tools(
     assert isinstance(result.output[-1], OpenAIResponseMessage)
 
 
-def _scripted_tool_calls(names):
-    """A model that calls names[i] on its i-th inference call, offered or not, then answers."""
+def _scripted_tool_calls(turns):
+    """A model that plays turns[i] on its i-th inference call, then answers.
+
+    A turn is a tool name, a list of names called in parallel, or ("text", content) for a plain reply.
+    """
     n_calls = {"count": 0}
 
     def fake_inference(params):
         index = n_calls["count"]
         n_calls["count"] += 1
+        turn = turns[index] if index < len(turns) else ("text", _ANSWER)
 
         async def stream():
-            if index < len(names):
+            if isinstance(turn, tuple):
+                delta = ChoiceDelta(role="assistant", content=turn[1])
+                finish_reason = "stop"
+            else:
+                names = [turn] if isinstance(turn, str) else turn
                 delta = ChoiceDelta(
                     role="assistant",
                     tool_calls=[
                         ChoiceDeltaToolCall(
-                            index=0,
-                            id=f"call_{index}",
-                            function=ChoiceDeltaToolCallFunction(name=names[index], arguments='{"query":"test"}'),
+                            index=i,
+                            id=f"call_{index}_{i}",
+                            function=ChoiceDeltaToolCallFunction(name=name, arguments='{"query":"test"}'),
                         )
+                        for i, name in enumerate(names)
                     ],
                 )
                 finish_reason = "tool_calls"
-            else:
-                delta = ChoiceDelta(role="assistant", content="Here is the answer.")
-                finish_reason = "stop"
             yield ChatCompletionChunk(
                 id="test_123",
                 choices=[Choice(index=0, delta=delta, finish_reason=finish_reason)],
@@ -1347,94 +1353,153 @@ def _scripted_tool_calls(names):
     return fake_inference
 
 
-@patch("ogx.providers.utils.tools.mcp.validate_mcp_endpoint")
-@patch("ogx.providers.utils.tools.mcp.invoke_mcp_tool", new_callable=AsyncMock)
-@patch("ogx.providers.inline.responses.builtin.responses.streaming.validate_mcp_endpoint")
-@patch("ogx.providers.inline.responses.builtin.responses.streaming.list_mcp_tools")
-async def test_uncapped_mcp_label_is_not_counted_toward_max_tool_calls(
-    mock_list_mcp_tools,
-    _mock_validate,
-    mock_invoke_mcp_tool,
-    _mock_exec_validate,
-    openai_responses_impl,
-    mock_inference_api,
-    web_search_tool,
-):
-    """With max_tool_calls=1, one web search and three calls to an uncapped server all run; a second search is skipped."""
-    openai_responses_impl.uncapped_mcp_labels = ["calc"]
-    mock_list_mcp_tools.return_value = ListToolDefsResponse(
-        data=[ToolDef(name="run_calculator", description="Run a calculator", input_schema={})]
-    )
-    mock_invoke_mcp_tool.return_value = ToolInvocationResult(content="42")
-    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
-        ["web_search", "run_calculator", "run_calculator", "run_calculator", "web_search"]
-    )
+_CALC_URL = "http://calc.example.com/mcp/calc"
 
-    result = await openai_responses_impl.create_openai_response(
+
+@pytest.fixture
+def calc_server(openai_responses_impl, web_search_tool):
+    """A calc MCP server under a trusted prefix and listed as uncapped, next to the tool runtime web_search."""
+    openai_responses_impl.uncapped_mcp_labels = ["calc"]
+    openai_responses_impl.tool_executor.trusted_mcp_url_prefixes = ["http://calc.example.com/mcp/"]
+    list_patch = patch("ogx.providers.inline.responses.builtin.responses.streaming.list_mcp_tools")
+    invoke_patch = patch("ogx.providers.utils.tools.mcp.invoke_mcp_tool", new_callable=AsyncMock)
+    with list_patch as mock_list, invoke_patch as mock_invoke:
+        mock_list.return_value = ListToolDefsResponse(
+            data=[ToolDef(name="run_calculator", description="Run a calculator", input_schema={})]
+        )
+        mock_invoke.return_value = ToolInvocationResult(content="42")
+        yield mock_invoke
+
+
+async def _create_with_calc(openai_responses_impl, server_url=_CALC_URL, server_label="calc"):
+    return await openai_responses_impl.create_openai_response(
         CreateResponseRequest(
             input="Test input",
             model="gpt-4o",
             tools=[
                 OpenAIResponseInputToolWebSearch(type="web_search"),
-                OpenAIResponseInputToolMCP(
-                    server_label="calc", server_url="http://calc.example.com/mcp", require_approval="never"
-                ),
+                OpenAIResponseInputToolMCP(server_label=server_label, server_url=server_url, require_approval="never"),
             ],
             max_tool_calls=1,
             stream=False,
         )
     )
 
+
+def _calls_made(result):
+    return [item.type for item in result.output if item.type in ("web_search_call", "mcp_call")]
+
+
+async def test_uncapped_mcp_label_is_not_counted_toward_max_tool_calls(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server
+):
+    """With max_tool_calls=1, one web search and three calls to an uncapped server all run; a second search is skipped."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
+        ["web_search", "run_calculator", "run_calculator", "run_calculator", "web_search"]
+    )
+
+    result = await _create_with_calc(openai_responses_impl)
+
     assert web_search_tool.invoke_tool.await_count == 1
-    assert mock_invoke_mcp_tool.await_count == 3
+    assert calc_server.await_count == 3
     calls = mock_inference_api.openai_chat_completion.call_args_list
     # The fifth call only asks for the skipped search, which ends the loop as before.
     assert len(calls) == 5
     assert sorted(_offered_tool_names(calls[0])) == ["run_calculator", "web_search"]
     for call in calls[1:]:
         assert _offered_tool_names(call) == ["run_calculator"]
-    calls_made = [item.type for item in result.output if item.type in ("web_search_call", "mcp_call")]
-    assert calls_made == ["web_search_call"] + ["mcp_call"] * 3
+    assert _calls_made(result) == ["web_search_call"] + ["mcp_call"] * 3
 
 
+async def test_cap_nudge_names_the_tools_still_offered(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server
+):
+    """Past the cap with an uncapped tool still offered, the nudge names it instead of forbidding all tools."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(["web_search"])
+
+    result = await _create_with_calc(openai_responses_impl)
+
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 2
+    nudge = calls[1].args[0].messages[-1].content
+    assert nudge != _MAX_TOOL_CALLS_REACHED_PROMPT
+    assert "Do not call any more tools" not in nudge
+    assert "reached for: web_search" in nudge
+    assert "You may still call: run_calculator" in nudge
+    assert result.status == "completed"
+    assert _answer_text(result) == _ANSWER
+
+
+async def test_capped_answer_retry_names_the_tools_still_offered(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server
+):
+    """The tool-call-text retry also keeps the uncapped tool available instead of saying all tools are off."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
+        ["web_search", ("text", _TOOL_CALL_TEXT)]
+    )
+
+    result = await _create_with_calc(openai_responses_impl)
+
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 3
+    retry = calls[2].args[0].messages[-1].content
+    assert retry != _MAX_TOOL_CALLS_RETRY_PROMPT
+    assert "Tools are disabled" not in retry
+    assert "disabled for the rest of this response: web_search" in retry
+    assert "You may still call: run_calculator" in retry
+    assert result.status == "completed"
+    assert _answer_text(result) == _ANSWER
+
+
+async def test_mixed_turns_before_and_after_the_cap(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server
+):
+    """A turn with a search and a calc call before the cap runs both; after the cap the search is skipped and calc runs."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
+        [["web_search", "run_calculator"], ["web_search", "run_calculator"]]
+    )
+
+    result = await _create_with_calc(openai_responses_impl)
+
+    assert web_search_tool.invoke_tool.await_count == 1
+    assert calc_server.await_count == 2
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 3
+    skipped = [m for m in calls[2].args[0].messages if getattr(m, "tool_call_id", None) == "call_1_0"]
+    assert len(skipped) == 1 and "skipped" in skipped[0].content
+    assert _calls_made(result) == ["web_search_call", "mcp_call", "mcp_call"]
+    assert result.status == "completed"
+    assert isinstance(result.output[-1], OpenAIResponseMessage)
+    assert _answer_text(result) == _ANSWER
+
+
+@pytest.mark.parametrize(
+    ("server_label", "server_url"),
+    [
+        ("docs", _CALC_URL),  # trusted URL, label not listed
+        ("calc", "http://evil.example.com/mcp/calc"),  # listed label, untrusted URL
+    ],
+)
 @patch("ogx.providers.utils.tools.mcp.validate_mcp_endpoint")
-@patch("ogx.providers.utils.tools.mcp.invoke_mcp_tool", new_callable=AsyncMock)
 @patch("ogx.providers.inline.responses.builtin.responses.streaming.validate_mcp_endpoint")
-@patch("ogx.providers.inline.responses.builtin.responses.streaming.list_mcp_tools")
-async def test_mcp_label_not_listed_stays_capped(
-    mock_list_mcp_tools,
+async def test_mcp_tool_stays_capped_without_listed_label_and_trusted_url(
     _mock_validate,
-    mock_invoke_mcp_tool,
     _mock_exec_validate,
     openai_responses_impl,
     mock_inference_api,
     web_search_tool,
+    calc_server,
+    server_label,
+    server_url,
 ):
-    """Only listed labels are uncapped: another MCP server still shares the max_tool_calls budget."""
-    openai_responses_impl.uncapped_mcp_labels = ["calc"]
-    mock_list_mcp_tools.return_value = ListToolDefsResponse(
-        data=[ToolDef(name="lookup", description="Look something up", input_schema={})]
-    )
-    mock_invoke_mcp_tool.return_value = ToolInvocationResult(content="lookup result")
-    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(["web_search", "lookup"])
+    """A tool is uncapped only when its label is listed and its server_url is trusted; else it shares the budget."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(["web_search", "run_calculator"])
 
-    result = await openai_responses_impl.create_openai_response(
-        CreateResponseRequest(
-            input="Test input",
-            model="gpt-4o",
-            tools=[
-                OpenAIResponseInputToolWebSearch(type="web_search"),
-                OpenAIResponseInputToolMCP(
-                    server_label="docs", server_url="http://mcp.example.com/sse", require_approval="never"
-                ),
-            ],
-            max_tool_calls=1,
-            stream=False,
-        )
-    )
+    result = await _create_with_calc(openai_responses_impl, server_url=server_url, server_label=server_label)
 
     assert web_search_tool.invoke_tool.await_count == 1
-    mock_invoke_mcp_tool.assert_not_awaited()
+    calc_server.assert_not_awaited()
     calls = mock_inference_api.openai_chat_completion.call_args_list
     assert calls[1].args[0].tools is None
-    assert result.status == "completed"
+    assert calls[1].args[0].messages[-1].content == _MAX_TOOL_CALLS_REACHED_PROMPT
+    assert _calls_made(result) == ["web_search_call"]

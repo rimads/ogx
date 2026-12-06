@@ -14,6 +14,7 @@ from opentelemetry import trace
 
 from ogx.core.datatypes import VectorStoresConfig
 from ogx.log import get_logger
+from ogx.providers.utils.common.url_validation import matches_trusted_url_prefix
 from ogx_api import (
     ImageContentItem,
     InvalidParameterError,
@@ -434,11 +435,7 @@ class ToolExecutor:
 
         try:
             if mcp_tool_to_server and function_name in mcp_tool_to_server:
-                from ogx.providers.utils.tools.mcp import (
-                    invoke_mcp_tool,
-                    matches_trusted_url_prefix,
-                    validate_mcp_endpoint,
-                )
+                from ogx.providers.utils.tools.mcp import invoke_mcp_tool, validate_mcp_endpoint
 
                 mcp_tool = mcp_tool_to_server[function_name]
                 if not mcp_tool.server_url:

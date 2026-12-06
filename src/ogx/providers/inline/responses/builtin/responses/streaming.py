@@ -15,10 +15,11 @@ from openai.types.shared_params import FunctionDefinition
 from opentelemetry import trace
 
 from ogx.log import get_logger
+from ogx.providers.utils.common.url_validation import matches_trusted_url_prefix
 from ogx.providers.utils.inference.openai_compat import convert_tooldef_to_openai_tool
 from ogx.providers.utils.inference.prompt_adapter import interleaved_content_as_str
 from ogx.providers.utils.inference.stream_utils import close_async_stream
-from ogx.providers.utils.tools.mcp import list_mcp_tools, matches_trusted_url_prefix, validate_mcp_endpoint
+from ogx.providers.utils.tools.mcp import list_mcp_tools, validate_mcp_endpoint
 from ogx_api import (
     AllowedToolsFilter,
     ApprovalFilter,
@@ -257,6 +258,24 @@ _MAX_TOOL_CALLS_RETRY_PROMPT = (
     "Tools are disabled for the rest of this response. Reply to the user in plain text only, "
     "using the tool results you already have. Do not write tool calls."
 )
+
+
+def _max_tool_calls_prompts(capped: list[str], remaining: list[str]) -> tuple[str, str]:
+    """Cap nudge and retry message for when some tools are still offered after max_tool_calls."""
+    capped_names, remaining_names = ", ".join(capped), ", ".join(remaining)
+    reached = (
+        f"The tool call limit for this response has been reached for: {capped_names}. Do not call those tools "
+        f"again. You may still call: {remaining_names}. Otherwise answer the request now using the tool results "
+        "you already have."
+    )
+    retry = (
+        f"These tools are disabled for the rest of this response: {capped_names}. You may still call: "
+        f"{remaining_names}, as real tool calls only. Otherwise reply to the user in plain text, using the tool "
+        "results you already have. Do not write tool calls as text."
+    )
+    return reached, retry
+
+
 # Openers of tool calls written as text (GLM/Hermes, Llama, special-token styles), and a bare GLM argument tag.
 _TOOL_CALL_TEXT_OPENERS = ("<tool_call", "<function=", "<|tool_call", "<arg_key")
 _MAX_TOOL_CALL_OPENER_LEN = max(len(opener) for opener in _TOOL_CALL_TEXT_OPENERS)
@@ -772,6 +791,7 @@ class StreamingResponseOrchestrator:
                 # those tools; otherwise the model can keep asking and never answer.
                 request_messages = messages
                 tools_dropped = False
+                reached_prompt, retry_prompt = _MAX_TOOL_CALLS_REACHED_PROMPT, _MAX_TOOL_CALLS_RETRY_PROMPT
                 if self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls:
                     function_names = self._function_tool_names()
                     offered_tools = effective_tools or []
@@ -782,8 +802,17 @@ class StreamingResponseOrchestrator:
                     ] or None
                     # Request-only nudge: without it some models write the next tool call as text.
                     tools_dropped = len(effective_tools or []) < len(offered_tools)
+                    remaining = [tool.get("function", {}).get("name") for tool in effective_tools or []]
+                    if tools_dropped and any(self._is_uncapped_tool(name) for name in remaining):
+                        # Uncapped tools are still offered, so don't tell the model that all tools are off.
+                        capped = [
+                            name
+                            for name in (tool.get("function", {}).get("name") for tool in offered_tools)
+                            if name not in remaining
+                        ]
+                        reached_prompt, retry_prompt = _max_tool_calls_prompts(capped, remaining)
                     if tools_dropped:
-                        request_messages = [*messages, OpenAIUserMessageParam(content=_MAX_TOOL_CALLS_REACHED_PROMPT)]
+                        request_messages = [*messages, OpenAIUserMessageParam(content=reached_prompt)]
                     if not effective_tools or (
                         isinstance(chat_tool_choice, dict)
                         and self._is_capped_tool(chat_tool_choice.get("function", {}).get("name"), function_names)
@@ -831,9 +860,7 @@ class StreamingResponseOrchestrator:
                 )
                 # Copy before the first call: the router mutates params.model.
                 retry_params = (
-                    params.model_copy(
-                        update={"messages": [*messages, OpenAIUserMessageParam(content=_MAX_TOOL_CALLS_RETRY_PROMPT)]}
-                    )
+                    params.model_copy(update={"messages": [*messages, OpenAIUserMessageParam(content=retry_prompt)]})
                     if tools_dropped
                     else None
                 )
@@ -1190,8 +1217,11 @@ class StreamingResponseOrchestrator:
         return name not in function_names and self._is_server_side_tool(name) and not self._is_uncapped_tool(name)
 
     def _is_uncapped_tool(self, name: str | None) -> bool:
+        # The label alone is caller-chosen; the trusted server_url ties it to an operator-run server.
         server = self.mcp_tool_to_server.get(name) if name else None
-        return server is not None and server.server_label in self.uncapped_mcp_labels
+        if server is None or server.server_label not in self.uncapped_mcp_labels or not server.server_url:
+            return False
+        return matches_trusted_url_prefix(server.server_url, self.tool_executor.trusted_mcp_url_prefixes)
 
     def _separate_tool_calls(
         self, current_response, messages, reasoning_content: str | None = None

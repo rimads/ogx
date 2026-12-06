@@ -81,6 +81,7 @@ from ogx_api import (
     OpenAIResponseObjectStreamResponseMcpCallArgumentsDelta,
     OpenAIResponseObjectStreamResponseMcpCallArgumentsDone,
     OpenAIResponseObjectStreamResponseMcpListToolsCompleted,
+    OpenAIResponseObjectStreamResponseMcpListToolsFailed,
     OpenAIResponseObjectStreamResponseMcpListToolsInProgress,
     OpenAIResponseObjectStreamResponseOutputItemAdded,
     OpenAIResponseObjectStreamResponseOutputItemDone,
@@ -1217,9 +1218,12 @@ class StreamingResponseOrchestrator:
         return name not in function_names and self._is_server_side_tool(name) and not self._is_uncapped_tool(name)
 
     def _is_uncapped_tool(self, name: str | None) -> bool:
-        # The label alone is caller-chosen; the trusted server_url ties it to an operator-run server.
         server = self.mcp_tool_to_server.get(name) if name else None
-        if server is None or server.server_label not in self.uncapped_mcp_labels or not server.server_url:
+        return server is not None and self._is_uncapped_server(server)
+
+    def _is_uncapped_server(self, server: OpenAIResponseInputToolMCP) -> bool:
+        # The label alone is caller-chosen; the trusted server_url ties it to an operator-run server.
+        if server.server_label not in self.uncapped_mcp_labels or not server.server_url:
             return False
         return matches_trusted_url_prefix(server.server_url, self.tool_executor.trusted_mcp_url_prefixes)
 
@@ -2177,6 +2181,7 @@ class StreamingResponseOrchestrator:
         yield OpenAIResponseObjectStreamResponseMcpListToolsInProgress(
             sequence_number=self.sequence_number,
         )
+        tool_defs = None
         try:
             # Parse allowed/never allowed tools
             always_allowed = None
@@ -2189,7 +2194,6 @@ class StreamingResponseOrchestrator:
                     always_allowed = mcp_tool.allowed_tools.tool_names
 
             # Call list_mcp_tools
-            tool_defs = None
             list_id = f"mcp_list_{uuid.uuid4()}"
 
             # Get session manager from tool_executor if available (fix for #4452)
@@ -2272,6 +2276,17 @@ class StreamingResponseOrchestrator:
                 yield stream_event
 
         except Exception as e:
+            if tool_defs is None and self._is_uncapped_server(mcp_tool):
+                # Operator-added tools ride along on every request; one being down must not fail them all.
+                logger.warning(
+                    "Failed to list MCP tools, continuing without this server",
+                    server_label=mcp_tool.server_label,
+                    server_url=mcp_tool.server_url,
+                    error=str(e),
+                )
+                self.sequence_number += 1
+                yield OpenAIResponseObjectStreamResponseMcpListToolsFailed(sequence_number=self.sequence_number)
+                return
             # TODO: Emit mcp_list_tools.failed event if needed
             logger.exception("Failed to list MCP tools", server_url=mcp_tool.server_url, error=str(e))
             raise

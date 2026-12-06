@@ -4,6 +4,7 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -1368,11 +1369,11 @@ def calc_server(openai_responses_impl, web_search_tool):
             data=[ToolDef(name="run_calculator", description="Run a calculator", input_schema={})]
         )
         mock_invoke.return_value = ToolInvocationResult(content="42")
-        yield mock_invoke
+        yield SimpleNamespace(list=mock_list, invoke=mock_invoke)
 
 
-async def _create_with_calc(openai_responses_impl, server_url=_CALC_URL, server_label="calc"):
-    return await openai_responses_impl.create_openai_response(
+async def _create_with_calc(openai_responses_impl, server_url=_CALC_URL, server_label="calc", stream=False):
+    result = await openai_responses_impl.create_openai_response(
         CreateResponseRequest(
             input="Test input",
             model="gpt-4o",
@@ -1381,9 +1382,13 @@ async def _create_with_calc(openai_responses_impl, server_url=_CALC_URL, server_
                 OpenAIResponseInputToolMCP(server_label=server_label, server_url=server_url, require_approval="never"),
             ],
             max_tool_calls=1,
-            stream=False,
+            stream=stream,
         )
     )
+    if not stream:
+        return result
+    events = [event async for event in result]
+    return events[-1].response, events
 
 
 def _calls_made(result):
@@ -1401,7 +1406,7 @@ async def test_uncapped_mcp_label_is_not_counted_toward_max_tool_calls(
     result = await _create_with_calc(openai_responses_impl)
 
     assert web_search_tool.invoke_tool.await_count == 1
-    assert calc_server.await_count == 3
+    assert calc_server.invoke.await_count == 3
     calls = mock_inference_api.openai_chat_completion.call_args_list
     # The fifth call only asks for the skipped search, which ends the loop as before.
     assert len(calls) == 5
@@ -1462,7 +1467,7 @@ async def test_mixed_turns_before_and_after_the_cap(
     result = await _create_with_calc(openai_responses_impl)
 
     assert web_search_tool.invoke_tool.await_count == 1
-    assert calc_server.await_count == 2
+    assert calc_server.invoke.await_count == 2
     calls = mock_inference_api.openai_chat_completion.call_args_list
     assert len(calls) == 3
     skipped = [m for m in calls[2].args[0].messages if getattr(m, "tool_call_id", None) == "call_1_0"]
@@ -1498,8 +1503,73 @@ async def test_mcp_tool_stays_capped_without_listed_label_and_trusted_url(
     result = await _create_with_calc(openai_responses_impl, server_url=server_url, server_label=server_label)
 
     assert web_search_tool.invoke_tool.await_count == 1
-    calc_server.assert_not_awaited()
+    calc_server.invoke.assert_not_awaited()
     calls = mock_inference_api.openai_chat_completion.call_args_list
     assert calls[1].args[0].tools is None
     assert calls[1].args[0].messages[-1].content == _MAX_TOOL_CALLS_REACHED_PROMPT
     assert _calls_made(result) == ["web_search_call"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_uncapped_server_that_cannot_list_tools_is_dropped(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server, stream
+):
+    """If an uncapped server's tools cannot be listed, the request goes on without that server."""
+    calc_server.list.side_effect = ConnectionError("calc is down")
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls([])
+
+    created = await _create_with_calc(openai_responses_impl, stream=stream)
+    result, events = created if stream else (created, [])
+
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 1
+    assert _offered_tool_names(calls[0]) == ["web_search"]
+    assert not any(item.type == "mcp_list_tools" for item in result.output)
+    assert result.status == "completed"
+    assert _answer_text(result) == _ANSWER
+    if stream:
+        assert [e.type for e in events if e.type.startswith("response.mcp_list_tools")] == [
+            "response.mcp_list_tools.in_progress",
+            "response.mcp_list_tools.failed",
+        ]
+
+
+@pytest.mark.parametrize(
+    ("server_label", "server_url"),
+    [
+        ("docs", _CALC_URL),  # trusted URL, label not listed
+        ("calc", "http://evil.example.com/mcp/calc"),  # listed label, untrusted URL
+    ],
+)
+@patch("ogx.providers.inline.responses.builtin.responses.streaming.validate_mcp_endpoint")
+async def test_other_mcp_server_that_cannot_list_tools_still_fails_the_request(
+    _mock_validate, openai_responses_impl, mock_inference_api, web_search_tool, calc_server, server_label, server_url
+):
+    """Only uncapped servers are dropped on a listing failure; any other MCP server still fails the request."""
+    calc_server.list.side_effect = ConnectionError("server is down")
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls([])
+
+    with pytest.raises(ConnectionError, match="server is down"):
+        await _create_with_calc(openai_responses_impl, server_url=server_url, server_label=server_label)
+
+    mock_inference_api.openai_chat_completion.assert_not_called()
+
+
+async def test_failed_call_to_uncapped_tool_returns_an_error_result(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server
+):
+    """A failing uncapped tool call becomes an error result fed back to the model; the response still completes."""
+    calc_server.invoke.side_effect = RuntimeError("calc is down")
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(["run_calculator"])
+
+    result = await _create_with_calc(openai_responses_impl)
+
+    mcp_calls = [item for item in result.output if item.type == "mcp_call"]
+    assert len(mcp_calls) == 1
+    assert "calc is down" in (mcp_calls[0].error or "")
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 2
+    tool_messages = [m for m in calls[1].args[0].messages if getattr(m, "tool_call_id", None) == "call_0_0"]
+    assert len(tool_messages) == 1
+    assert result.status == "completed"
+    assert _answer_text(result) == _ANSWER

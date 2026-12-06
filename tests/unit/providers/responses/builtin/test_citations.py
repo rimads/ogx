@@ -132,6 +132,16 @@ def test_citations_that_end_a_clause(text, cited):
     assert [a.url for a in annotations] == cited
 
 
+def test_only_ascii_digits_number_a_source():
+    registry = CitationRegistry()
+    for n in range(1, 13):
+        registry.add(f"https://site{n}.com/", f"T{n}")
+    rewriter = CitationRewriter({}, registry)
+    rewriter.feed("Fact [1\u0661] and [1\u0662].")  # Arabic-Indic digits, read by int() as 11 and 12
+    rewriter.finish()
+    assert (rewriter.text, rewriter.annotations) == ("Fact [1\u0661] and [1\u0662].", [])
+
+
 def test_hold_back_stays_short():
     worst = ["[1, 2, 3, 4, 5, 6]", "[1234, 1234, 1234, 1234, 1234, 1234]", " (<|file-" + "a" * 64 + "|", "``"]
     for text in [*worst, "".join(worst), "x [9999, 9999, 9999, 9999, 9999, 9999] (<|file-" + "b" * 64]:

@@ -50,7 +50,7 @@ _TITLE_DROPPED = frozenset(
 )
 
 _NUMERIC_LABEL = re.compile(r"0x[0-9a-f]*|\d+")
-_NUMBER = r"[1-9]\d{0,3}"
+_NUMBER = r"[1-9][0-9]{0,3}"
 _NUMBERS = rf"{_NUMBER}(?:, ?{_NUMBER}){{0,5}}"
 _FILE_ID = r"file-[A-Za-z0-9_-]{1,64}"
 # A file marker <|id|>, [id] or (id), with the space before it and any parentheses around it. It counts in code too.

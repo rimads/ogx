@@ -221,7 +221,8 @@ class CitationsConfig(BaseModel):
         description=(
             "numbered: list each web_search result as [N] with its title and URL, ask the model to cite [N], and "
             "replace each cited number with a ([domain](url)) link carrying a url_citation. off: no web_search "
-            "citations. Responses with a JSON text format get no web_search citations."
+            "citations. Responses with a JSON text format get no web_search citations. A request's "
+            'metadata["avey_citations"], "numbered" or "off", overrides this; other values keep it.'
         ),
     )
 

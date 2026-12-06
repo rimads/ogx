@@ -1343,7 +1343,7 @@ class OpenAIResponsesImpl:
             request.previous_response_id,
             request.conversation,
             # Also without search tools: the answer can still cite numbers earlier turns showed.
-            number_sources=self.citations_config.web_search == "numbered",
+            number_sources=_citations_on(self.citations_config.web_search, request.metadata),
         )
 
         # Inherit skills from previous response if not explicitly provided
@@ -1873,3 +1873,15 @@ class OpenAIResponsesImpl:
         adapter = TypeAdapter(list[ConversationItem])
         validated_items = adapter.validate_python(conversation_items)
         await self.conversations_api.sync_items(conversation_id, AddItemsRequest(items=validated_items))
+
+
+CITATIONS_METADATA_KEY = "avey_citations"
+
+
+def _citations_on(server_default: str, metadata: dict[str, str] | None) -> bool:
+    """Whether web citations are numbered: the request's metadata says "numbered" or "off", else the server's
+    default does."""
+    value = (metadata or {}).get(CITATIONS_METADATA_KEY)
+    if value in ("numbered", "off"):
+        return value == "numbered"
+    return server_default == "numbered"

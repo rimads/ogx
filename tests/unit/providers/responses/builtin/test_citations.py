@@ -20,6 +20,7 @@ from ogx.providers.inline.responses.builtin.responses.citations import (
     sanitize_title,
     valid_url,
 )
+from ogx.providers.inline.responses.builtin.responses.memory import resolve_memory_owner_id
 from ogx.providers.utils.responses.responses_store import _OpenAIResponseObjectWithInputAndMessages
 from ogx_api import ConversationItemList
 from ogx_api.inference import OpenAIUserMessageParam
@@ -808,3 +809,58 @@ async def test_guardrails_check_the_model_text_not_the_links(
     assert [a.url for a in _streamed_answer(events, mock_responses_store).annotations] == [PY, DOCS]
     checked = [call.args[1] for call in guardrails.call_args_list]
     assert checked and checked[-1] == "Out [1]. More [2]."
+
+
+@pytest.mark.parametrize(
+    "server,metadata,on",
+    [
+        ("off", {"avey_citations": "numbered"}, True),
+        ("numbered", {"avey_citations": "off"}, False),
+        ("numbered", None, True),
+        ("off", None, False),
+        ("off", {"avey_citations": ""}, False),
+        ("numbered", {"avey_citations": "NUMBERED"}, True),
+        ("off", {"avey_citations": "yes"}, False),
+    ],
+)
+async def test_metadata_turns_citations_on_or_off(openai_responses_impl, mock_inference_api, server, metadata, on):
+    impl = openai_responses_impl
+    impl.citations_config = CitationsConfig(web_search=server)
+    _offer_web_search(impl)
+    _search(impl, mock_inference_api, [(PY, "P")], "Out [1].")
+
+    result = await impl.create_openai_response(
+        CreateResponseRequest(
+            input="a", model=MODEL, tools=[OpenAIResponseInputToolWebSearch(type="web_search")], metadata=metadata
+        )
+    )
+
+    assert _cited(result) == ([(PY, "P")] if on else [])
+    assert ("Sources:" in _tool_message(mock_inference_api)) == on
+
+
+async def test_citations_off_reads_no_extra_conversation_pages(
+    openai_responses_impl, mock_inference_api, mock_conversations_api, mock_responses_store
+):
+    mock_conversations_api.list_items.side_effect = [
+        ConversationItemList(
+            data=[OpenAIResponseMessage(role="user", content="a")], first_id="a", last_id="a", has_more=True
+        ),
+        ConversationItemList(
+            data=[OpenAIResponseMessage(role="user", content="b")], first_id="b", last_id="b", has_more=False
+        ),
+    ]
+    mock_responses_store.get_conversation_messages.return_value = None
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("hi")]
+
+    await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input="c", model=MODEL, conversation="conv_" + "a" * 48, metadata={"avey_citations": "off"}
+        )
+    )
+
+    assert mock_conversations_api.list_items.call_count == 1
+
+
+def test_the_citations_key_is_not_a_memory_owner():
+    assert resolve_memory_owner_id(None, {"avey_citations": "numbered"}, None) is None

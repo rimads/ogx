@@ -152,8 +152,8 @@ class CitationRegistry:
 
     def replay(self, items: Iterable[object], stored: bool) -> None:
         """Number the sources of earlier web_search_call items, and the chunks of earlier file_search_call items
-        (one result per chunk). Only stored history gives titles, from its url_citations; a client can send any
-        title."""
+        (one result per chunk). Only stored items, the server's own output, give titles, from their url_citations;
+        a client can send any title."""
         items = list(items)
         titles = _url_citation_titles(items) if stored else {}
         for item in items:

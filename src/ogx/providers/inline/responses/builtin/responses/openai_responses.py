@@ -380,13 +380,16 @@ class OpenAIResponsesImpl:
 
             tool_context.recover_tools_from_previous_response(previous_response)
             if citations:
-                citations.replay([*previous_response.input, *previous_response.output], stored=True)
+                # Only the output is server-written; the input holds whatever the client sent.
+                citations.replay(previous_response.input, stored=False)
+                citations.replay(previous_response.output, stored=True)
         elif conversation is not None:
             conversation_items = await self.conversations_api.list_items(
                 ListItemsRequest(conversation_id=conversation, order="asc")
             )
             if citations:
-                citations.replay(await self._all_conversation_items(conversation, conversation_items), stored=True)
+                # Clients can add conversation items, so their titles are not trusted.
+                citations.replay(await self._all_conversation_items(conversation, conversation_items), stored=False)
 
             # Use stored messages as source of truth (like previous_response.messages)
             stored_messages = await self.responses_store.get_conversation_messages(conversation)

@@ -215,7 +215,7 @@ class ChatCompletionContext(BaseModel):
     extra_body: dict | None = None
     approval_requests: list[OpenAIResponseMCPApprovalRequest] = []
     approval_responses: dict[str, OpenAIResponseMCPApprovalResponse] = {}
-    # None when web citations are off, or the request offers neither web_search nor file_search
+    # None when web citations are off
     citations: CitationRegistry | None = None
 
     def __init__(

@@ -396,3 +396,25 @@ async def test_a_json_turn_labels_chunks_above_earlier_web_numbers(
     params = mock_inference_api.openai_chat_completion.call_args_list[-1].args[0]
     tool = next(m for m in reversed(params.messages) if getattr(m, "role", None) == "tool")
     assert "[3] document_id: file-abc" in "".join(part.text for part in tool.content)
+
+
+async def test_a_turn_without_search_tools_still_links_earlier_numbers(
+    openai_responses_impl, mock_inference_api, mock_responses_store
+):
+    impl = openai_responses_impl
+    _offer_web_search(impl)
+    tools = [OpenAIResponseInputToolWebSearch(type="web_search")]
+    _search(impl, mock_inference_api, [(PY, "Python Downloads"), (DOCS, "What's New")], "Out [1].")
+    turn1 = await impl.create_openai_response(CreateResponseRequest(input="a", model=MODEL, tools=tools))
+    mock_responses_store.get_response_object.return_value = _stored(
+        turn1, [OpenAIResponseMessage(role="user", content="a")]
+    )
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("As noted, see [2].")]
+
+    turn2 = await impl.create_openai_response(
+        CreateResponseRequest(input="b", model=MODEL, previous_response_id=turn1.id)
+    )
+
+    assert _cited(turn2) == [(DOCS, "docs.python.org")]
+    params = mock_inference_api.openai_chat_completion.call_args_list[-1].args[0]
+    assert "Sources:" not in str(params.messages)

@@ -67,8 +67,6 @@ from ogx_api import (
     OpenAIResponseInputMessageContentText,
     OpenAIResponseInputTool,
     OpenAIResponseInputToolChoice,
-    OpenAIResponseInputToolFileSearch,
-    OpenAIResponseInputToolWebSearch,
     OpenAIResponseMessage,
     OpenAIResponseObject,
     OpenAIResponseObjectStream,
@@ -1341,12 +1339,8 @@ class OpenAIResponsesImpl:
             request.tools,
             request.previous_response_id,
             request.conversation,
-            # Even a JSON turn keeps the numbers apart: file_search labels chunks there too.
-            number_sources=self.citations_config.web_search == "numbered"
-            and any(
-                isinstance(tool, OpenAIResponseInputToolWebSearch | OpenAIResponseInputToolFileSearch)
-                for tool in request.tools or []
-            ),
+            # Also without search tools: the answer can still cite numbers earlier turns showed.
+            number_sources=self.citations_config.web_search == "numbered",
         )
 
         # Inherit skills from previous response if not explicitly provided

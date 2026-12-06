@@ -107,6 +107,13 @@ def test_rewriter(chunks, files, text, cited):
         "Quoted '[1]' or [1]x or [2]-like.",
         "See [1, 2] then more.",
         "Fact[1].",
+        "Set x = [1].",
+        "x = [1, 2].",
+        "Pick option [2]:",
+        "Answer: [1]",
+        "Answer:\t[1, 2].",
+        "Both are true ([1],  [2, 3]).",
+        "x=([1, 2]).",
         "Fact [1]'s source, a [1]-b, a [1]/b, f([1]) and x,[1].",
     ],
 )
@@ -123,7 +130,7 @@ def test_bracketed_numbers_that_are_not_citations(text):
         ("Fact [1] and fact [2]!", [PY, DOCS]),
         ("Fact [1, 2] [3].", [PY, DOCS, AMP]),
         ("Fact [1]\n[2] item", [PY]),
-        ("Fact (see [1]) and [2]; done [1, 2]: yes", [PY, DOCS, PY, DOCS]),
+        ("Fact (see [1]) and [2]; done [1, 2]; yes", [PY, DOCS, PY, DOCS]),
         ("Fact [1]", [PY]),
         ("\u0647\u0630\u0647 \u062d\u0642\u064a\u0642\u0629 [1]\u060c \u0648\u0647\u0630\u0647 [2].", [PY, DOCS]),
         ("\u0647\u0644 \u0647\u0630\u0627 \u0635\u062d\u064a\u062d [1]\u061f \u0646\u0639\u0645 [2]\u061b", [PY, DOCS]),
@@ -138,6 +145,8 @@ def test_bracketed_numbers_that_are_not_citations(text):
         ("<li>Fact [1]</li>", [PY]),
         # Known ambiguity: an interval that ends a sentence reads as a citation.
         ("x is in the interval [1, 2].", [PY, DOCS]),
+        # Known ambiguity: a value that ends a sentence after a word reads as a citation.
+        ("The default is [3].", [AMP]),
     ],
 )
 def test_citations_that_end_a_clause(text, cited):

@@ -68,10 +68,12 @@ _HOLD = re.compile(
     rf"| ?(?:\(?(?:<(?:\|{_FILE_PREFIX}(?:\|>?)?)?|\[{_FILE_PREFIX}\]?|\({_FILE_PREFIX}\)?))?\Z"
     rf"|\[(?:{_NUMBER}(?:, ?(?:{_NUMBER})?){{0,5}}(?:\](?s:.)?)?)?\Z"
 )
-# What a web marker may not follow. A list [N, M] must also end its clause, so "[1, 2] as" is text.
+# What a web marker may not follow, and may not follow across whitespace (a value, as in "x = [1]"). A list
+# [N, M] must also come right after a word and a space, and end its clause, so "[1, 2] as" is text.
 _NOT_BEFORE = frozenset("[,=(")
-# Punctuation, in any script, that may follow a citation; the rest would make it a link, a word or a path.
-_NOT_AFTER = frozenset("-'/(]")
+_NOT_AFTER_VALUE = frozenset("=:")
+# Punctuation, in any script, that may follow a citation; the rest would make it a link, a word, a path or a label.
+_NOT_AFTER = frozenset("-'/(]:")
 _MARKDOWN_AFTER = frozenset("*_~<")
 # Inside code opened by a run of 1, 2 or 3+ backticks: what ends it, or a file marker.
 _CODE = {
@@ -232,6 +234,7 @@ class CitationRewriter:
         self._line_start = True
         self._tail = ""
         self._link_end = -1
+        self._last_visible = ""
 
     @property
     def text(self) -> str:
@@ -290,6 +293,10 @@ class CitationRewriter:
             return None
         if before in _NOT_BEFORE and not (before == "," and self._out_len - 1 == self._link_end):
             return False
+        if self._last_visible in _NOT_AFTER_VALUE:
+            return False
+        if "," in match["numbers"] and not (self._tail[1:] == " " and self._tail[:1].isalnum()):
+            return False
         if not after or after[0] in "\r\n" or _ends_clause(after[0]):
             return True
         if after[0] not in " \t" or after[1:] == "=":
@@ -341,5 +348,7 @@ class CitationRewriter:
             self._out.append(text)
             self._out_len += len(text)
             self._tail = (self._tail + text)[-2:]
+            if visible := text.rstrip():
+                self._last_visible = visible[-1]
             line = text.rsplit("\n", 1)
             self._line_start = (len(line) == 2 or self._line_start) and (not line[-1] or line[-1].isspace())

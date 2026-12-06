@@ -49,6 +49,7 @@ _TITLE_DROPPED = frozenset(
     ]
 )
 
+_NUMERIC_LABEL = re.compile(r"0x[0-9a-f]*|\d+")
 _NUMBER = r"[1-9]\d{0,3}"
 _NUMBERS = rf"{_NUMBER}(?:, ?{_NUMBER}){{0,5}}"
 _FILE_ID = r"file-[A-Za-z0-9_-]{1,64}"
@@ -79,8 +80,8 @@ _CODE = {
 
 
 def valid_url(url: object) -> str | None:
-    """url, unchanged, if it is a printable http(s) URL without spaces or angle brackets, whose host is an IPv6
-    address or made of letters, marks, digits, "-" and "_", else None."""
+    """url, unchanged, if it is a printable http(s) URL without spaces or angle brackets, whose host is public and
+    an IPv6 address or made of letters, marks, digits, "-" and "_", else None."""
     if not isinstance(url, str) or len(url) > _MAX_URL_CHARS or not url.isprintable() or any(c in url for c in " <>"):
         return None
     try:
@@ -95,7 +96,25 @@ def valid_url(url: object) -> str | None:
     # "%" in the host is an IPv6 zone id, which ipaddress accepts, or an encoded host.
     if parts.scheme not in ("http", "https") or not host or len(host) > 253 or "@" in parts.netloc or "%" in host:
         return None
+    if not _public_host(host):  # a link to an internal host is never a source
+        return None
     return url if "[" in parts.netloc or all(c in ".-_" or category(c)[0] in "LMN" for c in host) else None
+
+
+def _public_host(host: str) -> bool:
+    """Whether host can name a public site: not a loopback, private, link-local, unspecified, reserved or multicast
+    address, not localhost or under it, and not a single label."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.lower().rstrip(".").split(".")
+        # A numeric last label makes a browser read the host as an IPv4 address, as in 127.1 or 0x7f.0.0.1.
+        return len(labels) > 1 and labels[-1] != "localhost" and not _NUMERIC_LABEL.fullmatch(labels[-1])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return not (
+        ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified or ip.is_reserved or ip.is_multicast
+    )
 
 
 def link_label(url: str) -> str:

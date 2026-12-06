@@ -148,6 +148,41 @@ def test_chunk_labels_and_web_numbers_never_meet():
     assert registry.add(PY, "P") == 4
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://127.0.0.1/",
+        "http://127.1/",
+        "http://0x7f.0.0.1/",
+        "http://2130706433/",
+        "https://10.0.0.5/x",
+        "https://192.168.1.1/",
+        "https://172.16.0.1/",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://0.0.0.0/",
+        "https://240.0.0.1/",
+        "https://[::1]/",
+        "https://[::]/",
+        "https://[fe80::1]/",
+        "https://[fc00::1]/",
+        "https://[::ffff:127.0.0.1]/",
+        "https://[::ffff:10.0.0.1]/",
+        "https://localhost/",
+        "https://LOCALHOST./",
+        "https://api.localhost/",
+        "https://intranet/",
+        "https://intranet./",
+    ],
+)
+def test_internal_hosts_are_not_sources(url):
+    assert valid_url(url) is None
+
+
+def test_public_hosts_are_sources():
+    for url in ("https://8.8.8.8/", "https://[2001:4860:4860::8888]/", "https://example.com./", "https://a.b.co/"):
+        assert valid_url(url) == url
+
+
 def test_hostile_urls_and_titles():
     assert valid_url("http://[fe80::1%25eth0]/") is None
     assert valid_url("https://a.com/\ud800") is None
@@ -159,7 +194,7 @@ def test_hostile_urls_and_titles():
     assert valid_url("http://[v1.x]/") is None
     for host in ("\u092d\u093e\u0930\u0924.in", "\u0e40\u0e27\u0e47\u0e1a.th"):  # labels with combining marks
         assert valid_url(f"https://{host}/") == f"https://{host}/"
-    assert valid_url("http://[::1]:8080/p") == "http://[::1]:8080/p"
+    assert valid_url("http://[2606:4700::1111]:8080/p") == "http://[2606:4700::1111]:8080/p"
     assert link_label("http://\u0430pple.com/") == "xn--pple-43d.com"
     assert link_label("http://\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.com/") == "example.com"
     hostile = "http://a.com/x'(y)|`\\\""

@@ -548,3 +548,70 @@ async def test_off_leaves_answers_and_chunk_labels_alone(
     params = mock_inference_api.openai_chat_completion.call_args_list[-1].args[0]
     tool = next(m for m in reversed(params.messages) if getattr(m, "role", None) == "tool")
     assert "[1] document_id: file-abc" in "".join(part.text for part in tool.content)
+
+
+async def _chunks(parts: list[str], finish: str = "stop"):
+    for i, part in enumerate(parts):
+        yield ChatCompletionChunk(
+            id="answer",
+            created=1,
+            model=MODEL,
+            object="chat.completion.chunk",
+            choices=[
+                Choice(
+                    index=0,
+                    delta=ChoiceDelta(role="assistant", content=part),
+                    finish_reason=finish if i == len(parts) - 1 else None,
+                )
+            ],
+        )
+
+
+async def _stream(impl, inference_api, answers: list, **kwargs) -> list:
+    impl.tool_runtime_api.invoke_tool.return_value = ToolInvocationResult(
+        content='{"results": "..."}',
+        metadata={"query": "python", "sources": [{"url": PY, "title": "P"}, {"url": DOCS, "title": "D"}]},
+    )
+    inference_api.openai_chat_completion.side_effect = [fake_stream("tool_call_completion.yaml"), *answers]
+    _offer_web_search(impl)
+    stream = await impl.create_openai_response(
+        CreateResponseRequest(
+            input="a", model=MODEL, tools=[OpenAIResponseInputToolWebSearch(type="web_search")], stream=True, **kwargs
+        )
+    )
+    return [event async for event in stream]
+
+
+def _streamed_answer(events: list, store) -> OpenAIResponseOutputMessageContentOutputText:
+    """The answer, after checking that deltas, done events, the final and the stored response all agree."""
+    deltas = "".join(e.delta for e in events if e.type == "response.output_text.delta")
+    added = [e.annotation for e in events if e.type == "response.output_text.annotation.added"]
+    part = [e.part for e in events if e.type == "response.content_part.done"][-1]
+    item = [e.item for e in events if e.type == "response.output_item.done" and e.item.type == "message"][-1]
+    final = [e.response for e in events if e.type in ("response.completed", "response.incomplete")][-1]
+    stored = store.upsert_response_object.call_args.kwargs["response_object"]
+    answers = [
+        next(i for i in response.output if isinstance(i, OpenAIResponseMessage)).content[0]
+        for response in (final, stored)
+    ]
+    for content in [part, item.content[0], *answers]:
+        assert (content.text, content.annotations) == (deltas, added)
+    return answers[0]
+
+
+async def test_a_streamed_answer_matches_its_events(openai_responses_impl, mock_inference_api, mock_responses_store):
+    events = await _stream(openai_responses_impl, mock_inference_api, [_chunks(["Out [", "1", "]", ". More [2", "]"])])
+
+    answer = _streamed_answer(events, mock_responses_store)
+    assert [(a.url, answer.text[a.start_index : a.end_index]) for a in answer.annotations] == [
+        (PY, _link(PY, "python.org")),
+        (DOCS, _link(DOCS, "docs.python.org")),
+    ]
+
+
+async def test_a_streamed_answer_cut_mid_marker_keeps_its_tail(
+    openai_responses_impl, mock_inference_api, mock_responses_store
+):
+    events = await _stream(openai_responses_impl, mock_inference_api, [_chunks(["Out [1]. Then [2"], finish="length")])
+
+    assert _streamed_answer(events, mock_responses_store).text.endswith("Then [2")

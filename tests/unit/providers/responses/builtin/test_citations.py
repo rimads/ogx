@@ -28,6 +28,8 @@ from ogx_api.openai_responses import (
     OpenAIResponseMessage,
     OpenAIResponseOutputMessageContentOutputText,
     OpenAIResponseOutputMessageWebSearchToolCall,
+    WebSearchActionFind,
+    WebSearchActionOpenPage,
     WebSearchActionSearch,
     WebSearchSource,
 )
@@ -615,3 +617,27 @@ async def test_a_streamed_answer_cut_mid_marker_keeps_its_tail(
     events = await _stream(openai_responses_impl, mock_inference_api, [_chunks(["Out [1]. Then [2"], finish="length")])
 
     assert _streamed_answer(events, mock_responses_store).text.endswith("Then [2")
+
+
+@pytest.mark.parametrize(
+    "action", [WebSearchActionOpenPage(url=PY), WebSearchActionFind(url=PY, pattern="3.13")], ids=["open", "find"]
+)
+async def test_a_page_action_gets_no_numbers(openai_responses_impl, mock_inference_api, action):
+    impl = openai_responses_impl
+    _offer_web_search(impl)
+    _search(impl, mock_inference_api, [], "It says so [1].")
+    impl.tool_runtime_api.invoke_tool.return_value = ToolInvocationResult(
+        content="page text", metadata={"action": action, "sources": [{"url": PY, "title": "P"}]}
+    )
+
+    result = await impl.create_openai_response(
+        CreateResponseRequest(input="a", model=MODEL, tools=[OpenAIResponseInputToolWebSearch(type="web_search")])
+    )
+
+    tool_message = _tool_message(mock_inference_api)
+    assert "Sources:" not in tool_message and CITATION_INSTRUCTION not in tool_message
+    call = next(item for item in result.output if isinstance(item, OpenAIResponseOutputMessageWebSearchToolCall))
+    assert call.action == action
+    assert _cited(result) == []
+    message = next(item for item in result.output if isinstance(item, OpenAIResponseMessage))
+    assert message.content[0].text == "It says so [1]."

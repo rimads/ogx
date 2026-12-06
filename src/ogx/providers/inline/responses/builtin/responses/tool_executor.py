@@ -7,7 +7,7 @@
 import asyncio
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from opentelemetry import trace
@@ -52,7 +52,7 @@ from ogx_api import (
     WebSearchSource,
 )
 
-from .citations import CITATION_INSTRUCTION, REPLAYED_WEB_CALLS, CitationRegistry
+from .citations import CITATION_INSTRUCTION, REPLAYED_WEB_CALLS, CitationRegistry, escape_markers
 from .types import ChatCompletionContext, ToolExecutionResult
 
 logger = get_logger(name=__name__, category="agents::builtin")
@@ -137,15 +137,23 @@ def show_replayed_web_calls(
         if not isinstance(message, OpenAIToolMessageParam) or message.tool_call_id not in web_calls:
             continue
         content = message.content
-        if isinstance(content, str):
-            if content.startswith(_UNTRUSTED_TOOL_OUTPUT_HEADER):
-                continue
-            shown: str | list[Any] = citations.number_replayed(content)
-        else:
-            if any(part.text.startswith(_UNTRUSTED_TOOL_OUTPUT_HEADER) for part in content):
-                continue
-            shown = [part.model_copy(update={"text": citations.number_replayed(part.text)}) for part in content]
+        texts = [content] if isinstance(content, str) else [part.text for part in content]
+        if any(text.startswith(_UNTRUSTED_TOOL_OUTPUT_HEADER) for text in texts):
+            continue
+        shown = _map_text(content, lambda text: citations.number_replayed(escape_markers(text)))
         messages[i] = message.model_copy(update={"content": _wrap_untrusted_tool_output(shown)})
+
+
+def _map_text(content: str | list[Any], change: Callable[[str], str]) -> str | list[Any]:
+    """content with change applied to its text, a string or each text part."""
+    if isinstance(content, str):
+        return change(content)
+    return [
+        part.model_copy(update={"text": change(part.text)})
+        if isinstance(part, OpenAIChatCompletionContentPartTextParam)
+        else part
+        for part in content
+    ]
 
 
 class ToolExecutor:
@@ -723,6 +731,8 @@ class ToolExecutor:
                 msg_content = content_list
             else:
                 raise ValueError(f"Unknown result content type: {type(result_content)}")
+            if function.name == "web_search" and ctx is not None and ctx.citations:
+                msg_content = _map_text(msg_content, escape_markers)
             listed = (
                 ctx.citations.source_list(cited)
                 if cited and ctx.citations and ctx.response_format.type == "text"

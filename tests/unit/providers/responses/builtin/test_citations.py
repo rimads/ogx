@@ -1122,3 +1122,46 @@ async def test_an_opened_page_shows_a_replayed_number(openai_responses_impl, moc
 
     assert _listed(_tool_messages(mock_inference_api)[-1]) == {2: SITES[1]}
     assert [url for url, _ in _cited(result)] == [SITES[1]]
+
+
+PAGE_MARKERS = "As shown [1] and [12, 13] and [2,3]; not [x] or [0]."
+PAGE_MARKERS_SHOWN = (
+    PAGE_MARKERS.replace("[", chr(0xFF3B))
+    .replace("]", chr(0xFF3D))
+    .replace(chr(0xFF3B) + "x" + chr(0xFF3D), "[x]")
+    .replace(chr(0xFF3B) + "0" + chr(0xFF3D), "[0]")
+)
+
+
+async def test_page_markers_reach_the_model_fullwidth(openai_responses_impl, mock_inference_api):
+    history = _chat_history(({"query": "q"}, SITES[:1]))
+    history[2] = OpenAIResponseInputFunctionToolCallOutput(
+        call_id="call_replay_m1_0", output=f"{PAGE_MARKERS}\n- {SITES[0]}"
+    )
+    await _run_web(
+        openai_responses_impl,
+        mock_inference_api,
+        [{"query": "q"}, {"url": SITES[1]}],
+        "Done.",
+        [[(SITES[1], "Two")]],
+        pages={SITES[1]: PAGE_MARKERS},
+        history=history,
+    )
+
+    replayed, searched, opened = _tool_messages(mock_inference_api)
+    for text in (replayed, searched, opened):
+        assert PAGE_MARKERS_SHOWN in text and PAGE_MARKERS not in text
+    assert _listed(replayed) == {1: SITES[0]} and _listed(searched) == {2: SITES[1]} == _listed(opened)
+
+
+async def test_page_markers_stay_when_citations_are_off(openai_responses_impl, mock_inference_api):
+    openai_responses_impl.citations_config = CitationsConfig(web_search="off")
+    _offer_web_search(openai_responses_impl)
+    _search(openai_responses_impl, mock_inference_api, [(PY, PAGE_MARKERS)], "Done.")
+    openai_responses_impl.tool_runtime_api.invoke_tool.return_value.content = PAGE_MARKERS
+
+    await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(input="a", model=MODEL, tools=[OpenAIResponseInputToolWebSearch(type="web_search")])
+    )
+
+    assert PAGE_MARKERS in _tool_message(mock_inference_api)

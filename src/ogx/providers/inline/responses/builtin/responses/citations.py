@@ -271,6 +271,14 @@ REPLAYED_WEB_CALLS = frozenset({"web_search", "web_open"})
 _REPLAYED_URL_LINE = re.compile(r"^- (?P<url>\S+)$", re.MULTILINE)
 
 
+_PAGE_MARKER = re.compile(rf"\[(?P<numbers>{_NUMBERS})\]")
+
+
+def escape_markers(text: str) -> str:
+    """text with every [N] or [N, M] it holds in fullwidth brackets, so page text cannot cite a source."""
+    return _PAGE_MARKER.sub(lambda m: f"\uff3b{m['numbers']}\uff3d", text)
+
+
 def replayed_urls(output: object) -> list[str]:
     """The valid http(s) URLs of a replayed web call's "- <url>" lines, in order."""
     return [url for text in _texts(output) for url in _REPLAYED_URL_LINE.findall(text) if valid_url(url)]

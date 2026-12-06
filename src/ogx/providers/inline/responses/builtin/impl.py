@@ -148,6 +148,8 @@ class BuiltinResponsesImpl(Responses):
             compaction_config=self.config.compaction_config,
             memory_config=self.config.memory_config,
             citations_config=self.config.citations_config,
+            trusted_mcp_url_prefixes=self.config.trusted_mcp_url_prefixes,
+            uncapped_mcp_labels=self.config.uncapped_mcp_labels,
         )
         await self.openai_responses_impl.initialize()
 

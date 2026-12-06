@@ -7,12 +7,12 @@
 import asyncio
 import hashlib
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, cast
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import httpx2
 from mcp import ClientSession, MCPError
@@ -64,6 +64,36 @@ def validate_mcp_endpoint(endpoint: str) -> dict[str, str]:
     if not hostname:
         raise ValueError(f"Failed to parse hostname from URL: {endpoint}")
     return {hostname: resolve_public_ips(hostname)[0]}
+
+
+def _origin_and_path(url: str) -> tuple[tuple[str, str, int], str] | None:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return None
+    return (parsed.scheme, parsed.hostname, port), parsed.path or "/"
+
+
+def matches_trusted_url_prefix(url: str, prefixes: Iterable[str]) -> bool:
+    """Whether url has the scheme, host and port of a prefix and a path under the prefix path."""
+    target = _origin_and_path(url)
+    if target is None:
+        return False
+    origin, path = target
+    # Dot segments (also percent-encoded) could climb out of the prefix path.
+    if any(segment in (".", "..") for segment in unquote(path).replace("\\", "/").split("/")):
+        return False
+    for prefix in prefixes:
+        trusted = _origin_and_path(prefix)
+        if trusted is None or trusted[0] != origin:
+            continue
+        base = trusted[1]
+        if path == base or path.startswith(base if base.endswith("/") else base + "/"):
+            return True
+    return False
 
 
 class _PinnedIPTransport(httpx2.AsyncHTTPTransport):

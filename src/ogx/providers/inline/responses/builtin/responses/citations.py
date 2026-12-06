@@ -51,7 +51,23 @@ _TITLE_DROPPED = frozenset(
     ]
 )
 
-_NUMERIC_LABEL = re.compile(r"0x[0-9a-f]*|\d+")
+_NUMERIC_LABEL = re.compile(r"0x[0-9a-f]*|[0-9]+")
+_INTERNAL_SUFFIXES = (
+    ".internal",
+    ".local",
+    ".localdomain",
+    ".localhost",
+    ".home.arpa",
+    ".lan",
+    ".corp",
+    ".intranet",
+    ".svc",
+    ".cluster.local",
+)
+# IPv6 forms that carry an IPv4 address in their last 32 bits: compatible, mapped, translated and NAT64.
+_EMBEDS_IPV4 = tuple(
+    ipaddress.IPv6Network(network) for network in ("::/96", "::ffff:0:0/96", "::ffff:0:0:0/96", "64:ff9b::/96")
+)
 _NUMBER = r"[1-9][0-9]{0,3}"
 _LISTED_LINE = re.compile(r"^\[(?P<number>[1-9][0-9]{0,3})\] .*?(?P<url>\S+)$", re.MULTILINE)
 _NUMBERS = rf"{_NUMBER}(?:, ?{_NUMBER}){{0,5}}"
@@ -109,19 +125,26 @@ def valid_url(url: object) -> str | None:
 
 
 def _public_host(host: str) -> bool:
-    """Whether host can name a public site: not a loopback, private, link-local, unspecified, reserved or multicast
-    address, not localhost or under it, and not a single label."""
+    """Whether host can name a public site: not a non-global or multicast address, not a host a browser reads
+    as one, not an internal name such as localhost or *.internal, and not a single label. A public name that
+    resolves to a private address (nip.io and the like) cannot be told from the URL."""
+    if normalize("NFKC", host).lower() != host.lower():
+        return False  # full-width and compatibility forms a browser folds into another host
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        labels = host.lower().rstrip(".").split(".")
+        try:
+            name = host.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            return False
+        labels = name.split(".")
         # A numeric last label makes a browser read the host as an IPv4 address, as in 127.1 or 0x7f.0.0.1.
-        return len(labels) > 1 and labels[-1] != "localhost" and not _NUMERIC_LABEL.fullmatch(labels[-1])
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    return not (
-        ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified or ip.is_reserved or ip.is_multicast
-    )
+        if len(labels) < 2 or labels[-1] == "localhost" or _NUMERIC_LABEL.fullmatch(labels[-1]):
+            return False
+        return not any(f".{name}".endswith(suffix) for suffix in _INTERNAL_SUFFIXES)
+    if isinstance(ip, ipaddress.IPv6Address) and any(ip in network for network in _EMBEDS_IPV4):
+        ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return ip.is_global and not ip.is_multicast
 
 
 def link_label(url: str) -> str:

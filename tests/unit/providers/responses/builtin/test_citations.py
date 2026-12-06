@@ -234,6 +234,31 @@ def test_chunk_labels_and_web_numbers_never_meet():
         "https://api.localhost/",
         "https://intranet/",
         "https://intranet./",
+        "https://127.0.0.0x\uff11/",
+        "https://192.168.0.0x\uff11/",
+        "https://169.254.169.0\uff58fe/",
+        "https://127.0.0.\uff11/",
+        "https://a.\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54/",
+        "https://a.localhos\uff54/",
+        "https://a.\u217cocalhost/",
+        "https://a\u2488b.com/",
+        "https://100.64.0.1/",
+        "https://224.0.0.1/",
+        "https://metadata.google.internal/",
+        "https://vault.staging.avey.internal/",
+        "https://api.svc.cluster.local/",
+        "https://kubernetes.default.svc/",
+        "https://printer.local/",
+        "https://host.localdomain/",
+        "https://router.home.arpa/",
+        "https://nas.lan/",
+        "https://foo.corp/",
+        "https://wiki.intranet/",
+        "https://a.b.0x1f/",
+        "https://a.\ufb00/",
+        "https://[::127.0.0.1]/",
+        "https://[::ffff:0:7f00:1]/",
+        "https://[64:ff9b::a9fe:a9fe]/",
     ],
 )
 def test_internal_hosts_are_not_sources(url):
@@ -241,7 +266,9 @@ def test_internal_hosts_are_not_sources(url):
 
 
 def test_public_hosts_are_sources():
-    for url in ("https://8.8.8.8/", "https://[2001:4860:4860::8888]/", "https://example.com./", "https://a.b.co/"):
+    public = ["https://8.8.8.8/", "https://[2001:4860:4860::8888]/", "https://example.com./", "https://a.b.co/"]
+    public += ["https://fa\u00df.de/", "https://\u0645\u0648\u0642\u0639.\u0645\u0635\u0631/", "https://who.int/"]
+    for url in public:
         assert valid_url(url) == url
 
 

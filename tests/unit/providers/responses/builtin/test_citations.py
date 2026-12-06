@@ -405,7 +405,7 @@ async def test_three_turns_by_previous_response_id_keep_numbers_and_titles(
         CreateResponseRequest(input="b", model=MODEL, tools=tools, previous_response_id=turn1.id)
     )
     # A source shown again takes the title its search returned this time.
-    assert f"Sources:\n[2] What's New {DOCS}\n[3] PEP 745 {NEW}" in _tool_message(mock_inference_api)
+    assert f"Sources:\n[2] {DOCS}\n[3] {NEW}" in _tool_message(mock_inference_api)
     assert _cited(turn2) == [(NEW, "PEP 745"), (PY, "Python Downloads")]
 
     chain = [*chain, *turn1.output, OpenAIResponseMessage(role="user", content="b")]
@@ -941,7 +941,7 @@ async def test_a_live_search_numbers_after_replayed_calls(openai_responses_impl,
         CreateResponseRequest(input=history, model=MODEL, tools=[OpenAIResponseInputToolWebSearch(type="web_search")])
     )
 
-    assert f"[2] Two {SITES[1]}\n[3] Seven {SITES[6]}" in _tool_message(mock_inference_api)
+    assert f"[2] {SITES[1]}\n[3] {SITES[6]}" in _tool_message(mock_inference_api)
     assert [url for url, _ in _cited(result)] == [SITES[1], SITES[6]]
 
 
@@ -1230,3 +1230,18 @@ async def test_no_instruction_without_visible_numbers(openai_responses_impl, moc
     )
 
     assert _instructions(mock_inference_api) == [[]]
+
+
+async def test_a_live_search_lists_only_numbers_and_urls(openai_responses_impl, mock_inference_api):
+    await _run_web(
+        openai_responses_impl,
+        mock_inference_api,
+        [{"query": "q"}],
+        "Done.",
+        [[(SITES[0], "One [1] title"), (SITES[1], "Two")]],
+    )
+
+    text = _tool_messages(mock_inference_api)[0]
+    assert text.endswith(
+        f"\nSources:\n[1] {SITES[0]}\n[2] {SITES[1]}\n</untrusted_tool_output>\n\n{CITATION_INSTRUCTION}"
+    )

@@ -6,7 +6,7 @@
 
 """Citations in Responses answers.
 
-web_search results are listed to the model as `[N] title url`, numbered across the conversation. The model
+web_search results are listed to the model as `[N] url`, numbered across the conversation. The model
 cites `[N]`, and CitationRewriter replaces each cited number with ` ([domain](url))` and a url_citation spanning
 that link. file_search keeps its `<|file-id|>` markers, which the same pass removes and turns into file_citations.
 """
@@ -33,10 +33,8 @@ from ogx_api import (
 
 Annotation = OpenAIResponseAnnotationCitation | OpenAIResponseAnnotationFileCitation
 
-CITATION_INSTRUCTION = (
-    "When you use one of the numbered sources above, cite it with its number in square brackets at the end of "
-    "the sentence, before the punctuation, like 'This is a fact [1].' Use only the numbers listed."
-)
+# Kept short: it is sent on every inference call that has numbers to cite.
+CITATION_INSTRUCTION = "Cite a numbered source at the end of the sentence, like 'A fact [1].' Use only listed numbers."
 
 _MAX_URL_CHARS = 2048
 # Past this many links an answer keeps its markers as text, so a long URL cited many times stays cheap.
@@ -287,7 +285,8 @@ class CitationRegistry:
                     self.add(source.url, titles.get(source.url), listed=False)
 
     def source_list(self, numbers: Iterable[int]) -> str:
-        return "Sources:\n" + "\n".join(f"[{n}] {self.sources[n].title} {self.sources[n].url}" for n in numbers)
+        # Titles are in the results already; the list only pairs each number with its URL.
+        return "Sources:\n" + "\n".join(f"[{n}] {self.sources[n].url}" for n in numbers)
 
 
 # The function names a client replays earlier web calls under, and the line each page of a result is kept as.

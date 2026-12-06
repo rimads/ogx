@@ -147,6 +147,8 @@ class BuiltinResponsesImpl(Responses):
             skills_api=self.skills_api,
             compaction_config=self.config.compaction_config,
             memory_config=self.config.memory_config,
+            trusted_mcp_url_prefixes=self.config.trusted_mcp_url_prefixes,
+            uncapped_mcp_labels=self.config.uncapped_mcp_labels,
         )
         await self.openai_responses_impl.initialize()
 

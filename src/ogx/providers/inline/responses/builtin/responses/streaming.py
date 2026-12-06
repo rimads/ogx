@@ -18,7 +18,7 @@ from ogx.log import get_logger
 from ogx.providers.utils.inference.openai_compat import convert_tooldef_to_openai_tool
 from ogx.providers.utils.inference.prompt_adapter import interleaved_content_as_str
 from ogx.providers.utils.inference.stream_utils import close_async_stream
-from ogx.providers.utils.tools.mcp import list_mcp_tools, validate_mcp_endpoint
+from ogx.providers.utils.tools.mcp import list_mcp_tools, matches_trusted_url_prefix, validate_mcp_endpoint
 from ogx_api import (
     AllowedToolsFilter,
     ApprovalFilter,
@@ -393,6 +393,7 @@ class StreamingResponseOrchestrator:
         previous_response_id: str | None = None,
         parallel_tool_calls: bool | None = None,
         max_tool_calls: int | None = None,
+        uncapped_mcp_labels: list[str] | None = None,
         reasoning: OpenAIResponseReasoning | None = None,
         max_output_tokens: int | None = None,
         service_tier: ServiceTier | None = None,
@@ -427,6 +428,8 @@ class StreamingResponseOrchestrator:
         self.parallel_tool_calls = parallel_tool_calls
         # Max number of total calls to built-in tools that can be processed in a response
         self.max_tool_calls = max_tool_calls
+        # MCP servers whose calls neither count toward nor are cut off by max_tool_calls
+        self.uncapped_mcp_labels = set(uncapped_mcp_labels or [])
         self.reasoning = reasoning
         # An upper bound for the number of tokens that can be generated for a response
         self.max_output_tokens = max_output_tokens
@@ -954,7 +957,12 @@ class StreamingResponseOrchestrator:
                 messages = next_turn_messages
                 if not function_tool_calls and not non_function_tool_calls and not has_hallucinated_retries:
                     break
-                if tools_dropped and non_function_tool_calls and not function_tool_calls:
+                if (
+                    tools_dropped
+                    and non_function_tool_calls
+                    and not function_tool_calls
+                    and not any(self._is_uncapped_tool(tc.function.name) for tc in non_function_tool_calls)
+                ):
                     # Past the cap these calls were only skipped; asking again rarely ends in an answer.
                     logger.info("Exiting inference loop on a server-side tool call past max_tool_calls")
                     break
@@ -1179,7 +1187,11 @@ class StreamingResponseOrchestrator:
 
     def _is_capped_tool(self, name: str | None, function_names: set[str]) -> bool:
         """Whether max_tool_calls applies to a tool; function tools win a name clash, as in _separate_tool_calls."""
-        return name not in function_names and self._is_server_side_tool(name)
+        return name not in function_names and self._is_server_side_tool(name) and not self._is_uncapped_tool(name)
+
+    def _is_uncapped_tool(self, name: str | None) -> bool:
+        server = self.mcp_tool_to_server.get(name) if name else None
+        return server is not None and server.server_label in self.uncapped_mcp_labels
 
     def _separate_tool_calls(
         self, current_response, messages, reasoning_content: str | None = None
@@ -1922,9 +1934,14 @@ class StreamingResponseOrchestrator:
         """Coordinate execution of both function and non-function tool calls."""
         # Execute non-function tool calls
         for tool_call in non_function_tool_calls:
+            uncapped = self._is_uncapped_tool(tool_call.function.name)
             # if total calls made to built-in and mcp tools exceed max_tool_calls
             # then create a tool response message indicating the call was skipped
-            if self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls:
+            if (
+                not uncapped
+                and self.max_tool_calls is not None
+                and self.accumulated_builtin_tool_calls >= self.max_tool_calls
+            ):
                 logger.info(
                     "Ignoring built-in and mcp tool call since reached the limit", max_tool_calls=self.max_tool_calls
                 )
@@ -2016,7 +2033,8 @@ class StreamingResponseOrchestrator:
                 next_turn_messages.append(tool_response_message)
 
             # Track number of calls made to built-in and mcp tools
-            self.accumulated_builtin_tool_calls += 1
+            if not uncapped:
+                self.accumulated_builtin_tool_calls += 1
 
         # Execute function tool calls (client-side)
         for tool_call in function_tool_calls:
@@ -2152,7 +2170,9 @@ class StreamingResponseOrchestrator:
                     f"Failed to list MCP tools for server '{mcp_tool.server_label}': server_url is not set"
                 )
 
-            if caller_supplied_url:
+            if caller_supplied_url and not matches_trusted_url_prefix(
+                mcp_tool.server_url, self.tool_executor.trusted_mcp_url_prefixes
+            ):
                 # Validates the endpoint and returns pins routing the connection
                 # to the validated address, so a DNS-rebinding swap cannot
                 # redirect it (resolution happens right before connecting).

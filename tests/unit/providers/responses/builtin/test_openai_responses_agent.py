@@ -1308,3 +1308,133 @@ async def test_max_tool_calls_stops_offering_mcp_tools(
     assert calls[1].args[0].tool_choice is None
     assert result.status == "completed"
     assert isinstance(result.output[-1], OpenAIResponseMessage)
+
+
+def _scripted_tool_calls(names):
+    """A model that calls names[i] on its i-th inference call, offered or not, then answers."""
+    n_calls = {"count": 0}
+
+    def fake_inference(params):
+        index = n_calls["count"]
+        n_calls["count"] += 1
+
+        async def stream():
+            if index < len(names):
+                delta = ChoiceDelta(
+                    role="assistant",
+                    tool_calls=[
+                        ChoiceDeltaToolCall(
+                            index=0,
+                            id=f"call_{index}",
+                            function=ChoiceDeltaToolCallFunction(name=names[index], arguments='{"query":"test"}'),
+                        )
+                    ],
+                )
+                finish_reason = "tool_calls"
+            else:
+                delta = ChoiceDelta(role="assistant", content="Here is the answer.")
+                finish_reason = "stop"
+            yield ChatCompletionChunk(
+                id="test_123",
+                choices=[Choice(index=0, delta=delta, finish_reason=finish_reason)],
+                created=1234567890,
+                model="gpt-4o",
+                object="chat.completion.chunk",
+            )
+
+        return stream()
+
+    return fake_inference
+
+
+@patch("ogx.providers.utils.tools.mcp.validate_mcp_endpoint")
+@patch("ogx.providers.utils.tools.mcp.invoke_mcp_tool", new_callable=AsyncMock)
+@patch("ogx.providers.inline.responses.builtin.responses.streaming.validate_mcp_endpoint")
+@patch("ogx.providers.inline.responses.builtin.responses.streaming.list_mcp_tools")
+async def test_uncapped_mcp_label_is_not_counted_toward_max_tool_calls(
+    mock_list_mcp_tools,
+    _mock_validate,
+    mock_invoke_mcp_tool,
+    _mock_exec_validate,
+    openai_responses_impl,
+    mock_inference_api,
+    web_search_tool,
+):
+    """With max_tool_calls=1, one web search and three calls to an uncapped server all run; a second search is skipped."""
+    openai_responses_impl.uncapped_mcp_labels = ["calc"]
+    mock_list_mcp_tools.return_value = ListToolDefsResponse(
+        data=[ToolDef(name="run_calculator", description="Run a calculator", input_schema={})]
+    )
+    mock_invoke_mcp_tool.return_value = ToolInvocationResult(content="42")
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
+        ["web_search", "run_calculator", "run_calculator", "run_calculator", "web_search"]
+    )
+
+    result = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input="Test input",
+            model="gpt-4o",
+            tools=[
+                OpenAIResponseInputToolWebSearch(type="web_search"),
+                OpenAIResponseInputToolMCP(
+                    server_label="calc", server_url="http://calc.example.com/mcp", require_approval="never"
+                ),
+            ],
+            max_tool_calls=1,
+            stream=False,
+        )
+    )
+
+    assert web_search_tool.invoke_tool.await_count == 1
+    assert mock_invoke_mcp_tool.await_count == 3
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    # The fifth call only asks for the skipped search, which ends the loop as before.
+    assert len(calls) == 5
+    assert sorted(_offered_tool_names(calls[0])) == ["run_calculator", "web_search"]
+    for call in calls[1:]:
+        assert _offered_tool_names(call) == ["run_calculator"]
+    calls_made = [item.type for item in result.output if item.type in ("web_search_call", "mcp_call")]
+    assert calls_made == ["web_search_call"] + ["mcp_call"] * 3
+
+
+@patch("ogx.providers.utils.tools.mcp.validate_mcp_endpoint")
+@patch("ogx.providers.utils.tools.mcp.invoke_mcp_tool", new_callable=AsyncMock)
+@patch("ogx.providers.inline.responses.builtin.responses.streaming.validate_mcp_endpoint")
+@patch("ogx.providers.inline.responses.builtin.responses.streaming.list_mcp_tools")
+async def test_mcp_label_not_listed_stays_capped(
+    mock_list_mcp_tools,
+    _mock_validate,
+    mock_invoke_mcp_tool,
+    _mock_exec_validate,
+    openai_responses_impl,
+    mock_inference_api,
+    web_search_tool,
+):
+    """Only listed labels are uncapped: another MCP server still shares the max_tool_calls budget."""
+    openai_responses_impl.uncapped_mcp_labels = ["calc"]
+    mock_list_mcp_tools.return_value = ListToolDefsResponse(
+        data=[ToolDef(name="lookup", description="Look something up", input_schema={})]
+    )
+    mock_invoke_mcp_tool.return_value = ToolInvocationResult(content="lookup result")
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(["web_search", "lookup"])
+
+    result = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input="Test input",
+            model="gpt-4o",
+            tools=[
+                OpenAIResponseInputToolWebSearch(type="web_search"),
+                OpenAIResponseInputToolMCP(
+                    server_label="docs", server_url="http://mcp.example.com/sse", require_approval="never"
+                ),
+            ],
+            max_tool_calls=1,
+            stream=False,
+        )
+    )
+
+    assert web_search_tool.invoke_tool.await_count == 1
+    mock_invoke_mcp_tool.assert_not_awaited()
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert calls[1].args[0].tools is None
+    assert result.status == "completed"

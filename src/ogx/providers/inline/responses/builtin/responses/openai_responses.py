@@ -144,6 +144,8 @@ class OpenAIResponsesImpl:
         vector_stores_config: VectorStoresConfig | None = None,
         compaction_config=None,
         memory_config: MemoryConfig | None = None,
+        trusted_mcp_url_prefixes: list[str] | None = None,
+        uncapped_mcp_labels: list[str] | None = None,
     ):
         self.inference_api = inference_api
         self.tool_groups_api = tool_groups_api
@@ -159,7 +161,9 @@ class OpenAIResponsesImpl:
             tool_runtime_api=tool_runtime_api,
             vector_io_api=vector_io_api,
             vector_stores_config=vector_stores_config,
+            trusted_mcp_url_prefixes=trusted_mcp_url_prefixes,
         )
+        self.uncapped_mcp_labels = uncapped_mcp_labels or []
         self.prompts_api = prompts_api
         self.files_api = files_api
         self.connectors_api = connectors_api
@@ -1383,6 +1387,7 @@ class OpenAIResponsesImpl:
                 vector_io_api=self.vector_io_api,
                 vector_stores_config=self.tool_executor.vector_stores_config,
                 mcp_session_manager=mcp_session_manager,
+                trusted_mcp_url_prefixes=self.tool_executor.trusted_mcp_url_prefixes,
             )
 
             orchestrator = StreamingResponseOrchestrator(
@@ -1404,6 +1409,7 @@ class OpenAIResponsesImpl:
                 enable_guardrails=bool(request.guardrails),
                 instructions=request.instructions,
                 max_tool_calls=request.max_tool_calls,
+                uncapped_mcp_labels=self.uncapped_mcp_labels,
                 reasoning=request.reasoning,
                 max_output_tokens=request.max_output_tokens,
                 service_tier=request.service_tier,

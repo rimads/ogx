@@ -127,6 +127,7 @@ class ToolExecutor:
         vector_io_api: VectorIO,
         vector_stores_config: VectorStoresConfig | None = None,
         mcp_session_manager=None,
+        trusted_mcp_url_prefixes: list[str] | None = None,
     ):
         self.tool_groups_api = tool_groups_api
         self.tool_runtime_api = tool_runtime_api
@@ -137,6 +138,8 @@ class ToolExecutor:
         # Connector-resolved MCP endpoints are admin-configured and may be private.
         # Caller-supplied Responses server_url values are not added here and are SSRF-checked.
         self.trusted_mcp_endpoints: set[str] = set()
+        # Operator-configured server_url prefixes, trusted like connector-resolved endpoints.
+        self.trusted_mcp_url_prefixes: list[str] = trusted_mcp_url_prefixes or []
 
     async def execute_tool_call(
         self,
@@ -431,13 +434,19 @@ class ToolExecutor:
 
         try:
             if mcp_tool_to_server and function_name in mcp_tool_to_server:
-                from ogx.providers.utils.tools.mcp import invoke_mcp_tool, validate_mcp_endpoint
+                from ogx.providers.utils.tools.mcp import (
+                    invoke_mcp_tool,
+                    matches_trusted_url_prefix,
+                    validate_mcp_endpoint,
+                )
 
                 mcp_tool = mcp_tool_to_server[function_name]
                 if not mcp_tool.server_url:
                     raise ValueError(f"Failed to invoke MCP tool {function_name}: server_url is not set")
                 endpoint_pins = None
-                if mcp_tool.server_url not in self.trusted_mcp_endpoints:
+                if mcp_tool.server_url not in self.trusted_mcp_endpoints and not matches_trusted_url_prefix(
+                    mcp_tool.server_url, self.trusted_mcp_url_prefixes
+                ):
                     # Re-validate with a fresh resolution right before connecting,
                     # and pin the connection to the validated address so a
                     # DNS-rebinding swap cannot redirect it.

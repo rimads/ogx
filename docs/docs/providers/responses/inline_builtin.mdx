@@ -119,6 +119,8 @@ Return Markdown only. | Prompt template used to generate long-term memory summar
 | `memory_config.max_transcript_chars` | `int` | No | 20000 | Maximum number of characters stored in the searchable transcript section of a memory file. |
 | `moderation_endpoint` | `str \| None` | No |  | URL of an OpenAI-compatible /v1/moderations endpoint for guardrails. The endpoint must accept POST &#123;"input": "text"&#125; and return &#123;"results": [&#123;"flagged": bool, "categories": &#123;...&#125;&#125;]&#125;. |
 | `moderation_headers` | `dict[str, str] \| None` | No |  | HTTP headers to send with moderation endpoint requests. Use this to provide authentication for hosted moderation services (e.g., &#123;'Authorization': 'Bearer sk-...'&#125;). These headers are server-side only and never exposed to clients. |
+| `trusted_mcp_url_prefixes` | `list[str]` | No | [] | MCP server_url prefixes that skip the private-address check, e.g. '$&#123;env.GATEWAY_URL&#125;/mcp/'. A URL matches when scheme, host and port are equal and its path is under the prefix path. Only list endpoints that callers cannot point elsewhere. |
+| `uncapped_mcp_labels` | `list[str]` | No | [] | MCP server_label values whose tool calls do not count toward max_tool_calls and stay offered after it is reached. max_infer_iters still bounds them. |
 
 ## Sample Configuration
 

@@ -5,6 +5,7 @@
 # the root directory of this source tree.
 
 from typing import Any
+from urllib.parse import urlparse
 
 import tiktoken
 from pydantic import BaseModel, Field, field_validator
@@ -253,6 +254,34 @@ class BuiltinResponsesImplConfig(BaseModel):
         "(e.g., {'Authorization': 'Bearer sk-...'}). These headers are server-side only "
         "and never exposed to clients.",
     )
+
+    trusted_mcp_url_prefixes: list[str] = Field(
+        default_factory=list,
+        description="MCP server_url prefixes that skip the private-address check, e.g. "
+        "'${env.GATEWAY_URL}/mcp/'. A URL matches when scheme, host and port are equal and its "
+        "path is under the prefix path. Only list endpoints that callers cannot point elsewhere.",
+    )
+
+    uncapped_mcp_labels: list[str] = Field(
+        default_factory=list,
+        description="MCP server_label values whose tool calls do not count toward max_tool_calls "
+        "and stay offered after it is reached. max_infer_iters still bounds them.",
+    )
+
+    @field_validator("trusted_mcp_url_prefixes", mode="before")
+    @classmethod
+    def validate_trusted_mcp_url_prefixes(cls, v: Any) -> Any:
+        if not isinstance(v, list):
+            return v
+        # An unset ${env.X:+...} entry resolves to None or "": that entry is off.
+        prefixes = [p for p in v if p]
+        for prefix in prefixes:
+            parsed = urlparse(prefix) if isinstance(prefix, str) else None
+            if parsed is None or parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise ValueError(f"Invalid trusted_mcp_url_prefixes entry '{prefix}': need an http(s) URL with a host")
+            if parsed.query or parsed.fragment:
+                raise ValueError(f"Invalid trusted_mcp_url_prefixes entry '{prefix}': query and fragment not allowed")
+        return prefixes
 
     @classmethod
     def sample_run_config(cls, __distro_dir__: str) -> dict[str, Any]:

@@ -52,7 +52,7 @@ from ogx_api import (
     WebSearchSource,
 )
 
-from .citations import CITATION_INSTRUCTION, REPLAYED_WEB_CALLS, CitationRegistry, escape_markers
+from .citations import REPLAYED_WEB_CALLS, CitationRegistry, escape_markers
 from .types import ChatCompletionContext, ToolExecutionResult
 
 logger = get_logger(name=__name__, category="agents::builtin")
@@ -742,8 +742,6 @@ class ToolExecutor:
                 msg_content = _append_text(msg_content, listed)
             if function.name in _UNTRUSTED_CONTENT_TOOL_NAMES:
                 msg_content = _wrap_untrusted_tool_output(msg_content)
-            if listed:
-                msg_content = _append_text(msg_content, CITATION_INSTRUCTION)
             # OpenAIToolMessageParam accepts str | list[TextParam] but we may have images
             # This is runtime-safe as the API accepts it, but mypy complains
             input_message = OpenAIToolMessageParam(content=msg_content, tool_call_id=tool_call_id)  # type: ignore[arg-type]

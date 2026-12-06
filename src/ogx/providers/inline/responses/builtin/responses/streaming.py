@@ -767,7 +767,13 @@ class StreamingResponseOrchestrator:
                     ]
                 # Past max_tool_calls a server-side call is only skipped, so stop offering
                 # those tools; otherwise the model can keep asking and never answer.
-                request_messages = messages
+                # One citation instruction per call, after the last list of numbers; never kept in history.
+                cited_messages = (
+                    self.ctx.citations.with_instruction(messages)
+                    if self.ctx.citations and getattr(self.ctx.response_format, "type", None) == "text"
+                    else messages
+                )
+                request_messages = cited_messages
                 tools_dropped = False
                 if self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls:
                     function_names = self._function_tool_names()
@@ -780,7 +786,10 @@ class StreamingResponseOrchestrator:
                     # Request-only nudge: without it some models write the next tool call as text.
                     tools_dropped = len(effective_tools or []) < len(offered_tools)
                     if tools_dropped:
-                        request_messages = [*messages, OpenAIUserMessageParam(content=_MAX_TOOL_CALLS_REACHED_PROMPT)]
+                        request_messages = [
+                            *cited_messages,
+                            OpenAIUserMessageParam(content=_MAX_TOOL_CALLS_REACHED_PROMPT),
+                        ]
                     if not effective_tools or (
                         isinstance(chat_tool_choice, dict)
                         and self._is_capped_tool(chat_tool_choice.get("function", {}).get("name"), function_names)
@@ -829,7 +838,9 @@ class StreamingResponseOrchestrator:
                 # Copy before the first call: the router mutates params.model.
                 retry_params = (
                     params.model_copy(
-                        update={"messages": [*messages, OpenAIUserMessageParam(content=_MAX_TOOL_CALLS_RETRY_PROMPT)]}
+                        update={
+                            "messages": [*cited_messages, OpenAIUserMessageParam(content=_MAX_TOOL_CALLS_RETRY_PROMPT)]
+                        }
                     )
                     if tools_dropped
                     else None

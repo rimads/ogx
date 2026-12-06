@@ -13,12 +13,14 @@ that link. file_search keeps its `<|file-id|>` markers, which the same pass remo
 
 import ipaddress
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from typing import Any
 from unicodedata import category, normalize
 from urllib.parse import urlsplit
 
 from ogx_api import (
+    OpenAIChatCompletionContentPartTextParam,
     OpenAIResponseAnnotationCitation,
     OpenAIResponseAnnotationFileCitation,
     OpenAIResponseInputFunctionToolCallOutput,
@@ -217,11 +219,33 @@ class CitationRegistry:
     def mark_listed(self, messages: Iterable[object]) -> None:
         """Mark the numbers that the messages sent to the model list as "[N] title url"."""
         for message in messages:
-            for text in _texts(getattr(message, "content", None)):
-                for line in _LISTED_LINE.finditer(text):
-                    number = int(line["number"])
-                    if (source := self.sources.get(number)) and source.url == line["url"]:
-                        self.listed.add(number)
+            self.listed.update(self._numbers_listed(getattr(message, "content", None)))
+
+    def lists_shown(self, content: object) -> bool:
+        """Whether a message content lists a number the model is shown."""
+        return any(number in self.listed for number in self._numbers_listed(content))
+
+    def _numbers_listed(self, content: object) -> Iterator[int]:
+        for text in _texts(content):
+            for line in _LISTED_LINE.finditer(text):
+                number = int(line["number"])
+                if (source := self.sources.get(number)) and source.url == line["url"]:
+                    yield number
+
+    def with_instruction(self, messages: list[Any]) -> list[Any]:
+        """messages with the citation instruction once, after the last tool message that lists shown numbers,
+        outside its untrusted wrap. Unchanged when none does."""
+        for i in range(len(messages) - 1, -1, -1):
+            message = messages[i]
+            if getattr(message, "role", None) == "tool" and self.lists_shown(message.content):
+                content = message.content
+                instructed = (
+                    f"{content}\n\n{CITATION_INSTRUCTION}"
+                    if isinstance(content, str)
+                    else [*content, OpenAIChatCompletionContentPartTextParam(text=CITATION_INSTRUCTION)]
+                )
+                return [*messages[:i], message.model_copy(update={"content": instructed}), *messages[i + 1 :]]
+        return messages
 
     def number_replayed(self, text: str) -> str:
         """text with each "- <url>" line of a numbered source as "[n] <url>"."""

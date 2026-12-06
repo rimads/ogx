@@ -652,6 +652,9 @@ class ToolExecutor:
                     # Only typed objects are trusted; a dict falls back to search rather than risk parsing.
                     if isinstance(provider_action, WebSearchActionOpenPage | WebSearchActionFind):
                         message.action = provider_action
+                        # A page gets a number only if a search, live or replayed, already showed it.
+                        if ctx.citations and (number := ctx.citations.shown_number(provider_action.url)):
+                            cited[number] = None
                     else:
                         sources = []
                         for source in metadata.get("sources", []):

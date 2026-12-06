@@ -232,6 +232,11 @@ class CitationRegistry:
 
         return _REPLAYED_URL_LINE.sub(numbered, text)
 
+    def shown_number(self, url: object) -> int | None:
+        """The number of url if the model was already shown it; never a new one."""
+        number = self.numbers.get(url) if isinstance(url, str) else None
+        return number if number in self.listed else None
+
     def cited(self, number: int) -> WebSource | None:
         return self.sources.get(number) if number in self.listed else None
 

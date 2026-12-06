@@ -6,11 +6,18 @@
 
 import json
 import random
+import re
 import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from openai.types.chat.chat_completion_chunk import ChatCompletionChunk, Choice, ChoiceDelta
+from openai.types.chat.chat_completion_chunk import (
+    ChatCompletionChunk,
+    Choice,
+    ChoiceDelta,
+    ChoiceDeltaToolCall,
+    ChoiceDeltaToolCallFunction,
+)
 
 from ogx.providers.inline.responses.builtin.config import CitationsConfig
 from ogx.providers.inline.responses.builtin.responses.citations import (
@@ -955,6 +962,11 @@ def _tool_messages(inference_api, call: int = -1) -> list[str]:
     return ["\n".join(_texts_of(m.content)) for m in params.messages if getattr(m, "role", None) == "tool"]
 
 
+def _listed(text: str) -> dict[int, str]:
+    """The "[n] ... <url>" lines a tool message lists, by number."""
+    return {int(n): url for n, url in re.findall(r"^\[(\d+)\] .*?(\S+)$", text, re.MULTILINE)}
+
+
 def _texts_of(content) -> list[str]:
     return [content] if isinstance(content, str) else [part.text for part in content]
 
@@ -1023,3 +1035,90 @@ async def test_replayed_calls_do_not_count_toward_max_tool_calls(openai_response
 
     assert impl.tool_runtime_api.invoke_tool.call_count == 1
     assert _cited(result) == [(SITES[6], "Seven")]
+
+
+async def _web_call(call_id: str, arguments: dict):
+    yield ChatCompletionChunk(
+        id=call_id,
+        created=1,
+        model=MODEL,
+        object="chat.completion.chunk",
+        choices=[
+            Choice(
+                index=0,
+                delta=ChoiceDelta(
+                    role="assistant",
+                    tool_calls=[
+                        ChoiceDeltaToolCall(
+                            index=0,
+                            id=call_id,
+                            function=ChoiceDeltaToolCallFunction(name="web_search", arguments=json.dumps(arguments)),
+                        )
+                    ],
+                ),
+                finish_reason="tool_calls",
+            )
+        ],
+    )
+
+
+def _web_runtime(pages: dict[str, str]):
+    """A web_search runtime: a query returns the next batch of (url, title); a url opens that page, final URL
+    included, with the text pages gives it."""
+    batches: list[list[tuple[str, str]]] = []
+
+    async def invoke_tool(tool_name, kwargs):
+        if "url" in kwargs:
+            url = kwargs["url"]
+            action = WebSearchActionFind(url=url, pattern="x") if "find" in kwargs else WebSearchActionOpenPage(url=url)
+            return ToolInvocationResult(content=pages.get(url, f"Text of {url}"), metadata={"action": action})
+        found = batches.pop(0)
+        content = "\n\n".join(f"Title: {title}\nURL: {url}\n{pages.get(url, 'About ' + title)}" for url, title in found)
+        return ToolInvocationResult(
+            content=content, metadata={"query": kwargs["query"], "sources": [{"url": u, "title": t} for u, t in found]}
+        )
+
+    return invoke_tool, batches
+
+
+async def _run_web(impl, inference_api, calls: list[dict], answer: str, searches, pages=None, history="question"):
+    _offer_web_search(impl)
+    impl.tool_runtime_api.invoke_tool.side_effect, batches = _web_runtime(pages or {})
+    batches.extend(searches)
+    inference_api.openai_chat_completion.side_effect = [
+        *(_web_call(f"call_{i}", arguments) for i, arguments in enumerate(calls)),
+        _answer(answer),
+    ]
+    return await impl.create_openai_response(
+        CreateResponseRequest(
+            input=history,
+            model=MODEL,
+            tools=[OpenAIResponseInputToolWebSearch(type="web_search")],
+            metadata={"avey_citations": "numbered"},
+        )
+    )
+
+
+async def test_an_opened_page_shows_the_number_it_already_has(openai_responses_impl, mock_inference_api):
+    calls = [{"query": "q"}, {"url": SITES[0]}, {"url": SITES[3], "find": "x"}, {"query": "r"}]
+    result = await _run_web(
+        openai_responses_impl,
+        mock_inference_api,
+        calls,
+        "A [1]. D [4]. E [3].",
+        [[(SITES[0], "One"), (SITES[1], "Two")], [(SITES[4], "Five")]],
+    )
+
+    shown = [_listed(text) for text in _tool_messages(mock_inference_api)]
+    assert shown == [{1: SITES[0], 2: SITES[1]}, {1: SITES[0]}, {}, {3: SITES[4]}]  # the unregistered open took none
+    assert [url for url, _ in _cited(result)] == [SITES[0], SITES[4]]
+
+
+async def test_an_opened_page_shows_a_replayed_number(openai_responses_impl, mock_inference_api):
+    history = _chat_history(({"query": "q"}, SITES[:2]))
+    result = await _run_web(
+        openai_responses_impl, mock_inference_api, [{"url": SITES[1]}], "Opened [2].", [], history=history
+    )
+
+    assert _listed(_tool_messages(mock_inference_api)[-1]) == {2: SITES[1]}
+    assert [url for url, _ in _cited(result)] == [SITES[1]]

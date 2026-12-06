@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from ogx.core.datatypes import VectorStoresConfig
 from ogx.core.storage.datatypes import ResponsesStoreReference
+from ogx.providers.utils.common.url_validation import parse_trusted_url_prefix
 
 DEFAULT_SUMMARIZATION_PROMPT = (
     "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary "
@@ -253,6 +254,42 @@ class BuiltinResponsesImplConfig(BaseModel):
         "(e.g., {'Authorization': 'Bearer sk-...'}). These headers are server-side only "
         "and never exposed to clients.",
     )
+
+    trusted_mcp_url_prefixes: list[str] = Field(
+        default_factory=list,
+        description="MCP server_url prefixes that skip the private-address check and DNS pinning, e.g. "
+        "['${env.OGX_TRUSTED_MCP_URL_PREFIX:=}']; an unset or empty entry is dropped. A URL matches when "
+        "scheme, host and port are equal and its path is under the prefix path, which must not be '/'. "
+        "Only list endpoints that callers cannot point elsewhere.",
+    )
+
+    uncapped_mcp_labels: list[str] = Field(
+        default_factory=list,
+        description="MCP server_label values whose tool calls do not count toward max_tool_calls and stay "
+        "offered after it is reached, e.g. ['${env.OGX_UNCAPPED_MCP_LABEL:=}']; an unset or empty entry is "
+        "dropped. Applies only to servers whose server_url is under a trusted_mcp_url_prefixes entry. "
+        "max_infer_iters bounds the turns, so these calls are bounded by max_infer_iters times the calls per turn.",
+    )
+
+    uncapped_mcp_list_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description="Timeout for listing the tools of an uncapped MCP server. On timeout or error the server is "
+        "left out and the response continues. Other MCP servers keep the client's own timeouts.",
+    )
+
+    @field_validator("trusted_mcp_url_prefixes", "uncapped_mcp_labels", mode="before")
+    @classmethod
+    def drop_empty_entries(cls, v: Any) -> Any:
+        # An unset ${env.X:=} entry resolves to "" (or None with :+): that entry is off.
+        return [entry for entry in v if entry] if isinstance(v, list) else v
+
+    @field_validator("trusted_mcp_url_prefixes")
+    @classmethod
+    def validate_trusted_mcp_url_prefixes(cls, v: list[str]) -> list[str]:
+        for prefix in v:
+            parse_trusted_url_prefix(prefix)
+        return v
 
     @classmethod
     def sample_run_config(cls, __distro_dir__: str) -> dict[str, Any]:

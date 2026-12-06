@@ -11,7 +11,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx2
 import pytest
 
-from ogx.providers.utils.common.url_validation import resolve_public_ips
+from ogx.providers.utils.common.url_validation import (
+    matches_trusted_url_prefix,
+    parse_trusted_url_prefix,
+    resolve_public_ips,
+)
 from ogx.providers.utils.tools.mcp import (
     _pinned_sse_client_factory,
     _PinnedIPTransport,
@@ -178,3 +182,84 @@ async def test_list_mcp_tools_still_allows_private_admin_endpoints() -> None:
 
     assert result.data == []
     mock_wrapper.assert_called_once()
+
+
+_TRUSTED_PREFIXES = ["http://gateway.svc:8080/mcp/", "https://tools.internal/api"]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://gateway.svc:8080/mcp/calc",
+        "http://gateway.svc:8080/mcp/",
+        "http://GATEWAY.svc:8080/mcp/calc?x=1",
+        "https://tools.internal/api",
+        "https://tools.internal:443/api/v1",
+    ],
+)
+def test_trusted_url_prefix_matches(url: str) -> None:
+    assert matches_trusted_url_prefix(url, _TRUSTED_PREFIXES)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://gateway.svc:8080/mcp-evil",
+        "http://gateway.svc:8080/mcp",
+        "http://gateway.svc:8080/other/mcp/calc",
+        "http://gateway.svc.evil.com:8080/mcp/calc",
+        "http://gateway.svc:8080@evil.com/mcp/calc",
+        "http://user@gateway.svc:8080/mcp/calc",
+        "http://user:pw@gateway.svc:8080/mcp/calc",
+        "http://gateway.svc:9090/mcp/calc",
+        "http://gateway.svc/mcp/calc",
+        "https://gateway.svc:8080/mcp/calc",
+        "http://gateway.svc:8080/mcp/../admin",
+        "http://gateway.svc:8080/mcp/%2e%2e/admin",
+        "http://gateway.svc:8080/mcp/..%5cadmin",
+        "https://tools.internal/apix",
+        "http://tools.internal/api",
+        "ftp://gateway.svc:8080/mcp/calc",
+        "http://gateway.svc:bad/mcp/calc",
+        "not a url",
+    ],
+)
+def test_trusted_url_prefix_rejects(url: str) -> None:
+    assert not matches_trusted_url_prefix(url, _TRUSTED_PREFIXES)
+
+
+def test_trusted_url_prefix_empty_list_trusts_nothing() -> None:
+    assert not matches_trusted_url_prefix("http://gateway.svc:8080/mcp/calc", [])
+
+
+def test_trusted_url_prefix_ignores_prefix_with_userinfo() -> None:
+    assert not matches_trusted_url_prefix("http://gateway.svc/mcp/calc", ["http://user@gateway.svc/mcp/"])
+
+
+def test_parse_trusted_url_prefix_returns_origin_and_path() -> None:
+    assert parse_trusted_url_prefix("http://Gateway.svc:8080/mcp/") == (("http", "gateway.svc", 8080), "/mcp/")
+    assert parse_trusted_url_prefix("https://tools.internal/api") == (("https", "tools.internal", 443), "/api")
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "/mcp/",
+        "gateway.svc/mcp/",
+        "ftp://gateway.svc/mcp/",
+        "http://gateway.svc:bad/mcp/",
+        "http://gateway.svc:99999/mcp/",
+        "http://user@gateway.svc/mcp/",
+        "http://gateway.svc/mcp/../admin/",
+        "http://gateway.svc/mcp/%2e%2e/",
+        "http://gateway.svc",
+        "http://gateway.svc/",
+        "http://gateway.svc:8080//mcp/",
+        "http://gateway.svc/mcp//",
+        "http://gateway.svc/mcp/?a=1",
+        "http://gateway.svc/mcp/#x",
+    ],
+)
+def test_parse_trusted_url_prefix_rejects(prefix: str) -> None:
+    with pytest.raises(ValueError, match="Failed to parse trusted URL prefix"):
+        parse_trusted_url_prefix(prefix)

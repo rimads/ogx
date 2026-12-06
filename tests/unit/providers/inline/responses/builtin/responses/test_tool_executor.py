@@ -355,6 +355,32 @@ class TestMcpEndpointSsrfValidation:
         validate_mcp_endpoint.assert_not_called()
         assert invoke_mcp_tool.call_args.kwargs["endpoint_pins"] is None
 
+    async def test_server_url_under_trusted_prefix_bypasses_validation(self, tool_executor, monkeypatch):
+        invoke_mcp_tool = AsyncMock(return_value=ToolInvocationResult(status="completed", content="ok"))
+        validate_mcp_endpoint = MagicMock()
+        monkeypatch.setattr("ogx.providers.utils.tools.mcp.invoke_mcp_tool", invoke_mcp_tool)
+        monkeypatch.setattr("ogx.providers.utils.tools.mcp.validate_mcp_endpoint", validate_mcp_endpoint)
+        tool_executor.trusted_mcp_url_prefixes = ["http://127.0.0.1:5199/mcp/"]
+
+        mcp_tool = OpenAIResponseInputToolMCP(server_label="calc", server_url="http://127.0.0.1:5199/mcp/calc")
+        error_exc, _ = await self._execute_mcp_tool(tool_executor, mcp_tool)
+
+        assert error_exc is None
+        validate_mcp_endpoint.assert_not_called()
+        assert invoke_mcp_tool.call_args.kwargs["endpoint_pins"] is None
+
+    async def test_private_server_url_outside_trusted_prefix_is_rejected(self, tool_executor, monkeypatch):
+        invoke_mcp_tool = AsyncMock()
+        monkeypatch.setattr("ogx.providers.utils.tools.mcp.invoke_mcp_tool", invoke_mcp_tool)
+        tool_executor.trusted_mcp_url_prefixes = ["http://127.0.0.1:5199/mcp/"]
+
+        mcp_tool = OpenAIResponseInputToolMCP(server_label="internal", server_url="http://127.0.0.1:5199/mcp-admin")
+        error_exc, result = await self._execute_mcp_tool(tool_executor, mcp_tool)
+
+        assert isinstance(error_exc, ValueError)
+        assert "private IP addresses are not allowed" in str(error_exc)
+        invoke_mcp_tool.assert_not_called()
+
     async def test_public_server_url_is_pinned_before_invoke(self, tool_executor, monkeypatch):
         invoke_mcp_tool = AsyncMock(return_value=ToolInvocationResult(status="completed", content="ok"))
         validate_mcp_endpoint = MagicMock(return_value={"mcp.example.com": "93.184.216.34"})

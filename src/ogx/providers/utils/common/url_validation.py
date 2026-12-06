@@ -6,7 +6,8 @@
 
 import ipaddress
 import socket
-from urllib.parse import urlparse
+from collections.abc import Iterable
+from urllib.parse import unquote, urlparse
 
 _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -58,3 +59,57 @@ def validate_url_not_private(url: str) -> None:
         raise ValueError(f"Failed to parse hostname from URL: {url}")
 
     resolve_public_ips(hostname)
+
+
+def http_origin_and_path(url: str) -> tuple[tuple[str, str, int], str] | None:
+    """Split an http(s) URL into ((scheme, host, port), path); None for anything a trusted prefix must not match.
+
+    User info, an invalid port and dot segments (also percent-encoded) give None.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return None
+    path = parsed.path or "/"
+    if any(segment in (".", "..") for segment in unquote(path).replace("\\", "/").split("/")):
+        return None
+    return (parsed.scheme, parsed.hostname, port), path
+
+
+def parse_trusted_url_prefix(prefix: str) -> tuple[tuple[str, str, int], str]:
+    """Parse a configured trusted URL prefix, raising ValueError for one that could not match as written."""
+    parts = http_origin_and_path(prefix)
+    if parts is None:
+        raise ValueError(
+            f"Failed to parse trusted URL prefix '{prefix}': need an http(s) URL with a host and a valid port, "
+            "without user info or dot segments"
+        )
+    parsed = urlparse(prefix)
+    if parsed.query or parsed.fragment or parsed.params:
+        raise ValueError(f"Failed to parse trusted URL prefix '{prefix}': query, params and fragment are not allowed")
+    if parts[1] == "/":
+        raise ValueError(f"Failed to parse trusted URL prefix '{prefix}': the path must not be empty or '/'")
+    if "//" in parts[1]:
+        raise ValueError(f"Failed to parse trusted URL prefix '{prefix}': the path must not contain '//'")
+    return parts
+
+
+def matches_trusted_url_prefix(url: str, prefixes: Iterable[str]) -> bool:
+    """Whether url has the scheme, host and port of a prefix and a path equal to or under the prefix path."""
+    target = http_origin_and_path(url)
+    if target is None:
+        return False
+    origin, path = target
+    for prefix in prefixes:
+        trusted = http_origin_and_path(prefix)
+        if trusted is None or trusted[0] != origin:
+            continue
+        base = trusted[1]
+        if path == base or path.startswith(base if base.endswith("/") else base + "/"):
+            return True
+    return False

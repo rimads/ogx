@@ -15,6 +15,7 @@ from opentelemetry import metrics
 from ogx.core.conversations.item_sync import SyncableConversations
 from ogx.core.datatypes import AccessRule
 from ogx.log import get_logger
+from ogx.providers.utils.common.url_validation import parse_trusted_url_prefix
 from ogx.providers.utils.responses.responses_store import ResponsesStore
 from ogx.telemetry.constants import (
     RESPONSES_AGENTIC_CALLS_TOTAL,
@@ -147,8 +148,16 @@ class BuiltinResponsesImpl(Responses):
             skills_api=self.skills_api,
             compaction_config=self.config.compaction_config,
             memory_config=self.config.memory_config,
+            trusted_mcp_url_prefixes=self.config.trusted_mcp_url_prefixes,
+            uncapped_mcp_labels=self.config.uncapped_mcp_labels,
+            uncapped_mcp_list_timeout_seconds=self.config.uncapped_mcp_list_timeout_seconds,
         )
         await self.openai_responses_impl.initialize()
+        for prefix in self.config.trusted_mcp_url_prefixes:
+            (scheme, host, port), path = parse_trusted_url_prefix(prefix)
+            logger.info("Trusting MCP server_url prefix", scheme=scheme, host=host, port=port, path=path)
+        if self.config.uncapped_mcp_labels:
+            logger.info("MCP labels exempt from max_tool_calls", labels=self.config.uncapped_mcp_labels)
 
     async def shutdown(self) -> None:
         if self.openai_responses_impl is not None:

@@ -4,6 +4,7 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
+import asyncio
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -15,6 +16,7 @@ from openai.types.shared_params import FunctionDefinition
 from opentelemetry import trace
 
 from ogx.log import get_logger
+from ogx.providers.utils.common.url_validation import matches_trusted_url_prefix
 from ogx.providers.utils.inference.openai_compat import convert_tooldef_to_openai_tool
 from ogx.providers.utils.inference.prompt_adapter import interleaved_content_as_str
 from ogx.providers.utils.inference.stream_utils import close_async_stream
@@ -80,6 +82,7 @@ from ogx_api import (
     OpenAIResponseObjectStreamResponseMcpCallArgumentsDelta,
     OpenAIResponseObjectStreamResponseMcpCallArgumentsDone,
     OpenAIResponseObjectStreamResponseMcpListToolsCompleted,
+    OpenAIResponseObjectStreamResponseMcpListToolsFailed,
     OpenAIResponseObjectStreamResponseMcpListToolsInProgress,
     OpenAIResponseObjectStreamResponseOutputItemAdded,
     OpenAIResponseObjectStreamResponseOutputItemDone,
@@ -257,6 +260,24 @@ _MAX_TOOL_CALLS_RETRY_PROMPT = (
     "Tools are disabled for the rest of this response. Reply to the user in plain text only, "
     "using the tool results you already have. Do not write tool calls."
 )
+
+
+def _max_tool_calls_prompts(capped: list[str], remaining: list[str]) -> tuple[str, str]:
+    """Cap nudge and retry message for when some tools are still offered after max_tool_calls."""
+    capped_names, remaining_names = ", ".join(capped), ", ".join(remaining)
+    reached = (
+        f"The tool call limit for this response has been reached for: {capped_names}. Do not call those tools "
+        f"again. You may still call: {remaining_names}. Otherwise answer the request now using the tool results "
+        "you already have."
+    )
+    retry = (
+        f"These tools are disabled for the rest of this response: {capped_names}. You may still call: "
+        f"{remaining_names}, as real tool calls only. Otherwise reply to the user in plain text, using the tool "
+        "results you already have. Do not write tool calls as text."
+    )
+    return reached, retry
+
+
 # Openers of tool calls written as text (GLM/Hermes, Llama, special-token styles), and a bare GLM argument tag.
 _TOOL_CALL_TEXT_OPENERS = ("<tool_call", "<function=", "<|tool_call", "<arg_key")
 _MAX_TOOL_CALL_OPENER_LEN = max(len(opener) for opener in _TOOL_CALL_TEXT_OPENERS)
@@ -393,6 +414,8 @@ class StreamingResponseOrchestrator:
         previous_response_id: str | None = None,
         parallel_tool_calls: bool | None = None,
         max_tool_calls: int | None = None,
+        uncapped_mcp_labels: list[str] | None = None,
+        uncapped_mcp_list_timeout_seconds: float = 5.0,
         reasoning: OpenAIResponseReasoning | None = None,
         max_output_tokens: int | None = None,
         service_tier: ServiceTier | None = None,
@@ -427,6 +450,9 @@ class StreamingResponseOrchestrator:
         self.parallel_tool_calls = parallel_tool_calls
         # Max number of total calls to built-in tools that can be processed in a response
         self.max_tool_calls = max_tool_calls
+        # MCP servers whose calls neither count toward nor are cut off by max_tool_calls
+        self.uncapped_mcp_labels = set(uncapped_mcp_labels or [])
+        self.uncapped_mcp_list_timeout_seconds = uncapped_mcp_list_timeout_seconds
         self.reasoning = reasoning
         # An upper bound for the number of tokens that can be generated for a response
         self.max_output_tokens = max_output_tokens
@@ -769,6 +795,7 @@ class StreamingResponseOrchestrator:
                 # those tools; otherwise the model can keep asking and never answer.
                 request_messages = messages
                 tools_dropped = False
+                reached_prompt, retry_prompt = _MAX_TOOL_CALLS_REACHED_PROMPT, _MAX_TOOL_CALLS_RETRY_PROMPT
                 if self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls:
                     function_names = self._function_tool_names()
                     offered_tools = effective_tools or []
@@ -779,8 +806,17 @@ class StreamingResponseOrchestrator:
                     ] or None
                     # Request-only nudge: without it some models write the next tool call as text.
                     tools_dropped = len(effective_tools or []) < len(offered_tools)
+                    remaining = [tool.get("function", {}).get("name") for tool in effective_tools or []]
+                    if tools_dropped and any(self._is_uncapped_tool(name) for name in remaining):
+                        # Uncapped tools are still offered, so don't tell the model that all tools are off.
+                        capped = [
+                            name
+                            for name in (tool.get("function", {}).get("name") for tool in offered_tools)
+                            if name not in remaining
+                        ]
+                        reached_prompt, retry_prompt = _max_tool_calls_prompts(capped, remaining)
                     if tools_dropped:
-                        request_messages = [*messages, OpenAIUserMessageParam(content=_MAX_TOOL_CALLS_REACHED_PROMPT)]
+                        request_messages = [*messages, OpenAIUserMessageParam(content=reached_prompt)]
                     if not effective_tools or (
                         isinstance(chat_tool_choice, dict)
                         and self._is_capped_tool(chat_tool_choice.get("function", {}).get("name"), function_names)
@@ -828,9 +864,7 @@ class StreamingResponseOrchestrator:
                 )
                 # Copy before the first call: the router mutates params.model.
                 retry_params = (
-                    params.model_copy(
-                        update={"messages": [*messages, OpenAIUserMessageParam(content=_MAX_TOOL_CALLS_RETRY_PROMPT)]}
-                    )
+                    params.model_copy(update={"messages": [*messages, OpenAIUserMessageParam(content=retry_prompt)]})
                     if tools_dropped
                     else None
                 )
@@ -954,7 +988,12 @@ class StreamingResponseOrchestrator:
                 messages = next_turn_messages
                 if not function_tool_calls and not non_function_tool_calls and not has_hallucinated_retries:
                     break
-                if tools_dropped and non_function_tool_calls and not function_tool_calls:
+                if (
+                    tools_dropped
+                    and non_function_tool_calls
+                    and not function_tool_calls
+                    and not any(self._is_uncapped_tool(tc.function.name) for tc in non_function_tool_calls)
+                ):
                     # Past the cap these calls were only skipped; asking again rarely ends in an answer.
                     logger.info("Exiting inference loop on a server-side tool call past max_tool_calls")
                     break
@@ -1179,7 +1218,17 @@ class StreamingResponseOrchestrator:
 
     def _is_capped_tool(self, name: str | None, function_names: set[str]) -> bool:
         """Whether max_tool_calls applies to a tool; function tools win a name clash, as in _separate_tool_calls."""
-        return name not in function_names and self._is_server_side_tool(name)
+        return name not in function_names and self._is_server_side_tool(name) and not self._is_uncapped_tool(name)
+
+    def _is_uncapped_tool(self, name: str | None) -> bool:
+        server = self.mcp_tool_to_server.get(name) if name else None
+        return server is not None and self._is_uncapped_server(server)
+
+    def _is_uncapped_server(self, server: OpenAIResponseInputToolMCP) -> bool:
+        # The label alone is caller-chosen; the trusted server_url ties it to an operator-run server.
+        if server.server_label not in self.uncapped_mcp_labels or not server.server_url:
+            return False
+        return matches_trusted_url_prefix(server.server_url, self.tool_executor.trusted_mcp_url_prefixes)
 
     def _separate_tool_calls(
         self, current_response, messages, reasoning_content: str | None = None
@@ -1922,9 +1971,14 @@ class StreamingResponseOrchestrator:
         """Coordinate execution of both function and non-function tool calls."""
         # Execute non-function tool calls
         for tool_call in non_function_tool_calls:
+            uncapped = self._is_uncapped_tool(tool_call.function.name)
             # if total calls made to built-in and mcp tools exceed max_tool_calls
             # then create a tool response message indicating the call was skipped
-            if self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls:
+            if (
+                not uncapped
+                and self.max_tool_calls is not None
+                and self.accumulated_builtin_tool_calls >= self.max_tool_calls
+            ):
                 logger.info(
                     "Ignoring built-in and mcp tool call since reached the limit", max_tool_calls=self.max_tool_calls
                 )
@@ -2016,7 +2070,8 @@ class StreamingResponseOrchestrator:
                 next_turn_messages.append(tool_response_message)
 
             # Track number of calls made to built-in and mcp tools
-            self.accumulated_builtin_tool_calls += 1
+            if not uncapped:
+                self.accumulated_builtin_tool_calls += 1
 
         # Execute function tool calls (client-side)
         for tool_call in function_tool_calls:
@@ -2129,6 +2184,7 @@ class StreamingResponseOrchestrator:
         yield OpenAIResponseObjectStreamResponseMcpListToolsInProgress(
             sequence_number=self.sequence_number,
         )
+        tool_defs = None
         try:
             # Parse allowed/never allowed tools
             always_allowed = None
@@ -2141,7 +2197,6 @@ class StreamingResponseOrchestrator:
                     always_allowed = mcp_tool.allowed_tools.tool_names
 
             # Call list_mcp_tools
-            tool_defs = None
             list_id = f"mcp_list_{uuid.uuid4()}"
 
             # Get session manager from tool_executor if available (fix for #4452)
@@ -2152,7 +2207,9 @@ class StreamingResponseOrchestrator:
                     f"Failed to list MCP tools for server '{mcp_tool.server_label}': server_url is not set"
                 )
 
-            if caller_supplied_url:
+            if caller_supplied_url and not matches_trusted_url_prefix(
+                mcp_tool.server_url, self.tool_executor.trusted_mcp_url_prefixes
+            ):
                 # Validates the endpoint and returns pins routing the connection
                 # to the validated address, so a DNS-rebinding swap cannot
                 # redirect it (resolution happens right before connecting).
@@ -2168,14 +2225,18 @@ class StreamingResponseOrchestrator:
 
             # TODO: follow semantic conventions for Open Telemetry tool spans
             # https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/#execute-tool-span
+            # Bound only uncapped servers: they ride on every request, and a hung one would stall them all.
+            # asyncio.timeout (not wait_for) keeps the MCP session's task groups in this task.
+            list_timeout = self.uncapped_mcp_list_timeout_seconds if self._is_uncapped_server(mcp_tool) else None
             with tracer.start_as_current_span("list_mcp_tools", attributes=attributes):
-                tool_defs = await list_mcp_tools(
-                    endpoint=mcp_tool.server_url,
-                    headers=mcp_tool.headers,
-                    authorization=mcp_tool.authorization,
-                    session_manager=session_manager,
-                    endpoint_pins=endpoint_pins,
-                )
+                async with asyncio.timeout(list_timeout):
+                    tool_defs = await list_mcp_tools(
+                        endpoint=mcp_tool.server_url,
+                        headers=mcp_tool.headers,
+                        authorization=mcp_tool.authorization,
+                        session_manager=session_manager,
+                        endpoint_pins=endpoint_pins,
+                    )
 
             # Create the MCP list tools message
             mcp_list_message = OpenAIResponseOutputMessageMCPListTools(
@@ -2222,6 +2283,18 @@ class StreamingResponseOrchestrator:
                 yield stream_event
 
         except Exception as e:
+            if tool_defs is None and self._is_uncapped_server(mcp_tool):
+                # Operator-added tools ride along on every request; one being down must not fail them all.
+                logger.warning(
+                    "Failed to list MCP tools, continuing without this server",
+                    server_label=mcp_tool.server_label,
+                    server_url=mcp_tool.server_url,
+                    timed_out=isinstance(e, TimeoutError),
+                    error=str(e) or type(e).__name__,
+                )
+                self.sequence_number += 1
+                yield OpenAIResponseObjectStreamResponseMcpListToolsFailed(sequence_number=self.sequence_number)
+                return
             # TODO: Emit mcp_list_tools.failed event if needed
             logger.exception("Failed to list MCP tools", server_url=mcp_tool.server_url, error=str(e))
             raise

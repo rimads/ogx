@@ -56,18 +56,20 @@ _FILE_ID = r"file-[A-Za-z0-9_-]{1,64}"
 _FILE = (
     rf" ?(?P<paren>\()?(?:<\|(?P<pipe>{_FILE_ID})\|>|\[(?P<bracket>{_FILE_ID})\]|\((?P<round>{_FILE_ID})\))(?(paren)\))"
 )
-# Outside code: a backtick run that opens code, a web marker [N] or [N, M], or a file marker. A web marker followed
-# by "(" (a link), "=", or a letter or digit is not one.
-_TOKEN = re.compile(rf"(?P<ticks>(?<!`)`+)|\[(?P<numbers>{_NUMBERS})\](?![(A-Za-z0-9]| ?=)|{_FILE}")
+# Outside code: a backtick run that opens code, a web marker [N] or [N, M], or a file marker. Whether a web marker
+# cites is decided by CitationRewriter._cites.
+_TOKEN = re.compile(rf"(?P<ticks>(?<!`)`+)|\[(?P<numbers>{_NUMBERS})\]|{_FILE}")
 _FILE_PREFIX = r"(?:f(?:i(?:l(?:e(?:-[A-Za-z0-9_-]{0,64})?)?)?)?)?"
-# A tail that more text could still turn into a token, or that the next character decides (after a [N]). It is
-# held back until that is settled.
+# A tail that more text could still turn into a token, or a [N] whose next two characters are not all here yet.
+# It is held back until that is settled.
 _HOLD = re.compile(
     r"(?<!`)`{1,2}\Z"
-    rf"| ?(?:\[{_NUMBERS}\] ?)?"
-    rf"(?:\(?(?:<(?:\|{_FILE_PREFIX}(?:\|>?)?)?|\[{_FILE_PREFIX}\]?|\({_FILE_PREFIX}\)?)"
-    rf"|\[(?:{_NUMBER}(?:, ?(?:{_NUMBER})?){{0,5}}(?:\] ?)?)?)?\Z"
+    rf"| ?(?:\(?(?:<(?:\|{_FILE_PREFIX}(?:\|>?)?)?|\[{_FILE_PREFIX}\]?|\({_FILE_PREFIX}\)?))?\Z"
+    rf"|\[(?:{_NUMBER}(?:, ?(?:{_NUMBER})?){{0,5}}(?:\](?s:.)?)?)?\Z"
 )
+# What a web marker may follow, and be followed by. A list [N, M] must end its clause, so "[1, 2] as" is text.
+_NOT_BEFORE = frozenset("[,=(")
+_ENDS_CLAUSE = frozenset(".,;:!?)[")
 # Inside code opened by a run of 1, 2 or 3+ backticks: what ends it, or a file marker.
 _CODE = {
     1: re.compile(rf"(?:(?<!`)`(?!`)|\n)|{_FILE}"),
@@ -200,6 +202,8 @@ class CitationRewriter:
         self._code = 0
         # Where the last [N] left as text ends, so "[9][1]" and "x[1][2]" stay text whole.
         self._text_end = -1
+        # Whether the output since the last newline is only whitespace.
+        self._line_start = True
 
     @property
     def text(self) -> str:
@@ -245,14 +249,24 @@ class CitationRewriter:
         self._buf, self._start, self._offset = buf[keep:], end - keep, self._offset + keep
         return "".join(self._out[first_out:]), first_annotation
 
-    def _web(self, match: re.Match[str]) -> None:
+    def _cites(self, match: re.Match[str]) -> bool:
+        """Whether a web marker reads as a citation, not a list, interval, index or numbered line."""
         before = self._buf[match.start() - 1 : match.start()]
-        glued = (before.isascii() and before.isalnum()) or (
-            before == "]" and self._offset + match.start() == self._text_end
-        )
+        if self._line_start or (before.isascii() and before.isalnum()) or before in _NOT_BEFORE:
+            return False
+        if before == "]" and self._offset + match.start() == self._text_end:
+            return False
+        after = self._buf[match.end() : match.end() + 2]  # fewer only at the end of the answer, see _HOLD
+        if not after or after[0] in _ENDS_CLAUSE or after[0] in "\r\n":
+            return True
+        if after[0] not in " \t" or after[1:] == "=":
+            return False
+        return "," not in match["numbers"] or after[1:] in ("", "[", "\r", "\n")
+
+    def _web(self, match: re.Match[str]) -> None:
         numbers = [int(n) for n in match["numbers"].split(",")]
         sources = [s for n in numbers if self._sources and (s := self._sources.sources.get(n))]
-        if glued or len(sources) < len(numbers):
+        if not self._cites(match) or len(sources) < len(numbers):
             self._text_end = self._offset + match.end()
             self._emit(match[0])
             return
@@ -286,3 +300,5 @@ class CitationRewriter:
         if text:
             self._out.append(text)
             self._out_len += len(text)
+            line = text.rsplit("\n", 1)
+            self._line_start = (len(line) == 2 or self._line_start) and (not line[-1] or line[-1].isspace())

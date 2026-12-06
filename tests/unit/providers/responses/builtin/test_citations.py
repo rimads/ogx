@@ -89,6 +89,56 @@ def test_rewriter(chunks, files, text, cited):
             assert out[a.index] == "."
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Sorting gives [1, 2, 3] as the result.",
+        "The matrix is [[1, 2], [3, 1]].",
+        "Steps:\n[1] wash\n[2] dry",
+        "  [1] indented item",
+        "[2] at the very start.",
+        "f(x)=[1] here.",
+        "Pairs (1,[2]) and a,[1].",
+        "Index a[1] or 2[1].",
+        "Quoted '[1]' or [1]x or [2]-like.",
+        "See [1, 2] then more.",
+    ],
+)
+def test_bracketed_numbers_that_are_not_citations(text):
+    assert _rewrite([text]) == (text, [])
+
+
+@pytest.mark.parametrize(
+    "text,cited",
+    [
+        ("Fact [2].", [DOCS]),
+        ("Fact [1][2].", [PY, DOCS]),
+        ("Fact [1, 2].", [PY, DOCS]),
+        ("Fact [1] and fact [2]!", [PY, DOCS]),
+        ("Fact [1, 2] [3].", [PY, DOCS, AMP]),
+        ("Fact [1]\n[2] item", [PY]),
+        ("Fact (see [1]) and [2]; done [1, 2]: yes", [PY, DOCS, PY, DOCS]),
+        ("Fact [1]", [PY]),
+        # Known ambiguity: an interval that ends a sentence reads as a citation.
+        ("x is in the interval [1, 2].", [PY, DOCS]),
+    ],
+)
+def test_citations_that_end_a_clause(text, cited):
+    _, annotations = _rewrite([text])
+    assert [a.url for a in annotations] == cited
+
+
+def test_hold_back_stays_short():
+    worst = ["[1, 2, 3, 4, 5, 6]", "[1234, 1234, 1234, 1234, 1234, 1234]", " (<|file-" + "a" * 64 + "|", "``"]
+    for text in [*worst, "".join(worst), "x [9999, 9999, 9999, 9999, 9999, 9999] (<|file-" + "b" * 64]:
+        rewriter = CitationRewriter({}, _registry())
+        held = 0
+        for char in text:
+            rewriter.feed(char)
+            held = max(held, len(rewriter._buf) - rewriter._start)
+        assert held <= 80
+
+
 def test_chunk_labels_and_web_numbers_never_meet():
     registry = CitationRegistry()
     assert [registry.label_chunks(2), registry.label_chunks(3)] == [1, 1]  # no web number yet
@@ -116,9 +166,9 @@ def test_hostile_urls_and_titles():
     registry = CitationRegistry()
     registry.add(hostile, "T")
     rewriter = CitationRewriter({}, registry)
-    rewriter.feed("<img alt='[1]'>")
+    rewriter.feed("<img alt='Fact [1].'>")
     rewriter.finish()
-    assert rewriter.text == "<img alt=' ([a.com](http://a.com/x%27%28y%29%7C%60%5C%22))'>"
+    assert rewriter.text == "<img alt='Fact ([a.com](http://a.com/x%27%28y%29%7C%60%5C%22)).'>"
     assert [a.url for a in rewriter.annotations] == [hostile]
     assert sanitize_title(TAGGED, AMP) == "Guide"
     england = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
@@ -131,6 +181,7 @@ def test_any_chunking_gives_the_same_answer(seed):
     rnd = random.Random(seed)
     pieces = ["[1]", "[2]", "[1, 2]", "[9]", "[1][2]", "<|file-abc|>", "(<|file-abc|>)", "[file-abc]", "(file-x)"]
     pieces += ["`", "```", "\n", " ", "  ", "x", "Fact", ".", "(", ")", "=", "[", "]", "<|fi", "le-", "1", "&"]
+    pieces += [",", ";", "[1, 2]", "[3, 1]", "\t"]
     files = {"file-abc": "a.pdf"}
     for _ in range(200):
         text = "".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 30)))

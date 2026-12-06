@@ -21,8 +21,10 @@ from urllib.parse import urlsplit
 from ogx_api import (
     OpenAIResponseAnnotationCitation,
     OpenAIResponseAnnotationFileCitation,
+    OpenAIResponseInputFunctionToolCallOutput,
     OpenAIResponseMessage,
     OpenAIResponseOutputMessageFileSearchToolCall,
+    OpenAIResponseOutputMessageFunctionToolCall,
     OpenAIResponseOutputMessageWebSearchToolCall,
     WebSearchActionSearch,
 )
@@ -215,10 +217,8 @@ class CitationRegistry:
     def mark_listed(self, messages: Iterable[object]) -> None:
         """Mark the numbers that the messages sent to the model list as "[N] title url"."""
         for message in messages:
-            content = getattr(message, "content", None)
-            parts = [content] if isinstance(content, str) else [getattr(p, "text", None) for p in content or []]
-            for text in parts:
-                for line in _LISTED_LINE.finditer(text if isinstance(text, str) else ""):
+            for text in _texts(getattr(message, "content", None)):
+                for line in _LISTED_LINE.finditer(text):
                     number = int(line["number"])
                     if (source := self.sources.get(number)) and source.url == line["url"]:
                         self.listed.add(number)
@@ -227,13 +227,20 @@ class CitationRegistry:
         return self.sources.get(number) if number in self.listed else None
 
     def replay(self, items: Iterable[object], stored: bool) -> None:
-        """Number the sources of earlier web_search_call items, and the chunks of earlier file_search_call items
-        (one result per chunk). Only stored items, the server's own output, give titles, from their url_citations;
-        a client can send any title."""
+        """Number the sources of earlier web_search_call items, and of web calls a client replays as function_call
+        items with their outputs, and the chunks of earlier file_search_call items (one result per chunk). Only
+        stored items, the server's own output, give titles, from their url_citations; a client can send any
+        title."""
         items = list(items)
         titles = _url_citation_titles(items) if stored else {}
+        outputs = {
+            item.call_id: item.output for item in items if isinstance(item, OpenAIResponseInputFunctionToolCallOutput)
+        }
         for item in items:
-            if isinstance(item, OpenAIResponseOutputMessageFileSearchToolCall):
+            if isinstance(item, OpenAIResponseOutputMessageFunctionToolCall) and item.name in REPLAYED_WEB_CALLS:
+                for url in replayed_urls(outputs.get(item.call_id)):
+                    self.add(url, None, listed=False)
+            elif isinstance(item, OpenAIResponseOutputMessageFileSearchToolCall):
                 self.label_chunks(len(item.results or []))
             elif isinstance(item, OpenAIResponseOutputMessageWebSearchToolCall) and isinstance(
                 item.action, WebSearchActionSearch
@@ -243,6 +250,25 @@ class CitationRegistry:
 
     def source_list(self, numbers: Iterable[int]) -> str:
         return "Sources:\n" + "\n".join(f"[{n}] {self.sources[n].title} {self.sources[n].url}" for n in numbers)
+
+
+# The function names a client replays earlier web calls under, and the line each page of a result is kept as.
+REPLAYED_WEB_CALLS = frozenset({"web_search", "web_open"})
+_REPLAYED_URL_LINE = re.compile(r"^- (?P<url>\S+)$", re.MULTILINE)
+
+
+def replayed_urls(output: object) -> list[str]:
+    """The valid http(s) URLs of a replayed web call's "- <url>" lines, in order."""
+    return [url for text in _texts(output) for url in _REPLAYED_URL_LINE.findall(text) if valid_url(url)]
+
+
+def _texts(content: object) -> list[str]:
+    """The text of a message content or tool output: a string, or the text of each part."""
+    if isinstance(content, str):
+        return [content]
+    if isinstance(content, list):
+        return [text for part in content if isinstance(text := getattr(part, "text", None), str)]
+    return []
 
 
 def _ends_clause(char: str) -> bool:

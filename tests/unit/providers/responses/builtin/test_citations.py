@@ -4,6 +4,7 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
+import json
 import random
 import time
 from unittest.mock import AsyncMock, patch
@@ -26,10 +27,13 @@ from ogx_api import ConversationItemList
 from ogx_api.inference import OpenAIUserMessageParam
 from ogx_api.openai_responses import (
     OpenAIResponseAnnotationCitation,
+    OpenAIResponseInputFunctionToolCallOutput,
+    OpenAIResponseInputMessageContentText,
     OpenAIResponseInputToolFileSearch,
     OpenAIResponseInputToolWebSearch,
     OpenAIResponseMessage,
     OpenAIResponseOutputMessageContentOutputText,
+    OpenAIResponseOutputMessageFunctionToolCall,
     OpenAIResponseOutputMessageWebSearchToolCall,
     WebSearchActionFind,
     WebSearchActionOpenPage,
@@ -864,3 +868,71 @@ async def test_citations_off_reads_no_extra_conversation_pages(
 
 def test_the_citations_key_is_not_a_memory_owner():
     assert resolve_memory_owner_id(None, {"avey_citations": "numbered"}, None) is None
+
+
+# What a client replays for an earlier web call, as Avey Chat writes it.
+REPLAYED_NOTE = "Earlier result. Only the page addresses were kept, not the text you read:"
+REPLAYED_NOTHING = "Earlier result: no pages (it found nothing)."
+SITES = [f"https://site{n}.example/page" for n in range(1, 8)]
+
+
+def _replayed_call(
+    call_id: str, arguments: dict, name: str = "web_search"
+) -> OpenAIResponseOutputMessageFunctionToolCall:
+    return OpenAIResponseOutputMessageFunctionToolCall(call_id=call_id, name=name, arguments=json.dumps(arguments))
+
+
+def _replayed_output(
+    call_id: str, urls: list[str], as_parts: bool = False
+) -> OpenAIResponseInputFunctionToolCallOutput:
+    text = "\n".join([REPLAYED_NOTE, *(f"- {url}" for url in urls)]) if urls else REPLAYED_NOTHING
+    output = [OpenAIResponseInputMessageContentText(text=text)] if as_parts else text
+    return OpenAIResponseInputFunctionToolCallOutput(call_id=call_id, output=output)
+
+
+def test_replayed_web_calls_pair_with_their_outputs_by_call_id():
+    items = [
+        OpenAIResponseMessage(role="user", content="first"),
+        _replayed_call("c0", {"query": "q"}),
+        _replayed_call("c1", {"url": "https://evil.example/from-arguments"}, name="web_open"),
+        _replayed_call("c2", {"url": SITES[4]}),
+        _replayed_call("c3", {"query": "other"}, name="lookup"),
+        _replayed_output("c2", []),  # an open that found nothing
+        _replayed_output("c1", [SITES[2], "javascript:alert(1)", "https://127.0.0.1/x", SITES[0]], as_parts=True),
+        _replayed_output("c0", [SITES[0], SITES[1]]),
+        _replayed_output("c3", [SITES[5]]),
+    ]
+    registry = CitationRegistry()
+    registry.replay(items, stored=False)
+    assert registry.numbers == {SITES[0]: 1, SITES[1]: 2, SITES[2]: 3}
+    assert all(source.title == link_label(source.url) for source in registry.sources.values())
+
+
+def test_a_replayed_output_reads_only_its_url_lines():
+    output = f"{REPLAYED_NOTE}\n- {SITES[0]}\n-  {SITES[1]}\n- {SITES[2]} trailing\n* {SITES[3]}\nsee {SITES[4]}\n- {SITES[5]}"
+    registry = CitationRegistry()
+    registry.replay(
+        [_replayed_call("c0", {"query": "q"}), OpenAIResponseInputFunctionToolCallOutput(call_id="c0", output=output)],
+        stored=False,
+    )
+    assert list(registry.numbers) == [SITES[0], SITES[5]]
+
+
+async def test_a_live_search_numbers_after_replayed_calls(openai_responses_impl, mock_inference_api):
+    impl = openai_responses_impl
+    _offer_web_search(impl)
+    _search(impl, mock_inference_api, [(SITES[1], "Two"), (SITES[6], "Seven")], "See [2] and [3].")
+    history = [
+        OpenAIResponseMessage(role="user", content="first"),
+        _replayed_call("c0", {"query": "q"}),
+        _replayed_output("c0", [SITES[0], SITES[1]]),
+        OpenAIResponseMessage(role="assistant", content="Earlier answer."),
+        OpenAIResponseMessage(role="user", content="second"),
+    ]
+
+    result = await impl.create_openai_response(
+        CreateResponseRequest(input=history, model=MODEL, tools=[OpenAIResponseInputToolWebSearch(type="web_search")])
+    )
+
+    assert f"[2] Two {SITES[1]}\n[3] Seven {SITES[6]}" in _tool_message(mock_inference_api)
+    assert [url for url, _ in _cited(result)] == [SITES[1], SITES[6]]

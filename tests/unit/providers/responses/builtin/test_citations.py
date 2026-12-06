@@ -106,6 +106,8 @@ def test_rewriter(chunks, files, text, cited):
         "Index a[1] or 2[1].",
         "Quoted '[1]' or [1]x or [2]-like.",
         "See [1, 2] then more.",
+        "Fact[1].",
+        "Fact [1]'s source, a [1]-b, a [1]/b, f([1]) and x,[1].",
     ],
 )
 def test_bracketed_numbers_that_are_not_citations(text):
@@ -123,6 +125,17 @@ def test_bracketed_numbers_that_are_not_citations(text):
         ("Fact [1]\n[2] item", [PY]),
         ("Fact (see [1]) and [2]; done [1, 2]: yes", [PY, DOCS, PY, DOCS]),
         ("Fact [1]", [PY]),
+        ("\u0647\u0630\u0647 \u062d\u0642\u064a\u0642\u0629 [1]\u060c \u0648\u0647\u0630\u0647 [2].", [PY, DOCS]),
+        ("\u0647\u0644 \u0647\u0630\u0627 \u0635\u062d\u064a\u062d [1]\u061f \u0646\u0639\u0645 [2]\u061b", [PY, DOCS]),
+        ("\u0627\u0644\u0646\u062a\u064a\u062c\u0629 [1, 2]\u06d4", [PY, DOCS]),
+        ("\u8fd9\u662f\u4e8b\u5b9e[1]\u3002", [PY]),
+        ("This is **important [1]**.", [PY]),
+        ("This is *important [2]* and _key [1]_.", [DOCS, PY]),
+        ("The claim [1]\u2014though disputed\u2014holds.", [PY]),
+        ('\u201cQuoted claim [1]\u201d and "another [2]"', [PY, DOCS]),
+        ("Fact [1],[2].", [PY, DOCS]),
+        ("Fact ([1]) and ([1, 2]).", [PY, PY, DOCS]),
+        ("<li>Fact [1]</li>", [PY]),
         # Known ambiguity: an interval that ends a sentence reads as a citation.
         ("x is in the interval [1, 2].", [PY, DOCS]),
     ],
@@ -130,6 +143,15 @@ def test_bracketed_numbers_that_are_not_citations(text):
 def test_citations_that_end_a_clause(text, cited):
     _, annotations = _rewrite([text])
     assert [a.url for a in annotations] == cited
+
+
+def test_a_citation_in_parentheses_uses_them():
+    text, annotations = _rewrite(["Fact ([1, 2])."])
+    assert text == f"Fact ({_link(PY, 'python.org')[1:-1]}, {_link(DOCS, 'docs.python.org')[1:-1]})."
+    assert [text[a.start_index : a.end_index] for a in annotations] == [
+        _link(PY, "python.org")[1:-1],
+        _link(DOCS, "docs.python.org")[1:-1],
+    ]
 
 
 def test_only_ascii_digits_number_a_source():
@@ -619,6 +641,22 @@ async def test_a_streamed_answer_matches_its_events(openai_responses_impl, mock_
         (PY, _link(PY, "python.org")),
         (DOCS, _link(DOCS, "docs.python.org")),
     ]
+
+
+async def test_a_streamed_arabic_answer_matches_its_events(
+    openai_responses_impl, mock_inference_api, mock_responses_store
+):
+    parts = [
+        "\u0635\u062f\u0631 \u0627\u0644\u0625\u0635\u062f\u0627\u0631 [",
+        "1]",
+        "\u060c \u0648\u064a\u0636\u064a\u0641 [2",
+        "]\u061f",
+    ]
+    events = await _stream(openai_responses_impl, mock_inference_api, [_chunks(parts)])
+
+    answer = _streamed_answer(events, mock_responses_store)
+    assert [a.url for a in answer.annotations] == [PY, DOCS]
+    assert answer.text.endswith(f"{_link(DOCS, 'docs.python.org')}\u061f")
 
 
 async def test_a_streamed_answer_cut_mid_marker_keeps_its_tail(

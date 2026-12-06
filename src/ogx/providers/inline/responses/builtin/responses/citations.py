@@ -68,9 +68,11 @@ _HOLD = re.compile(
     rf"| ?(?:\(?(?:<(?:\|{_FILE_PREFIX}(?:\|>?)?)?|\[{_FILE_PREFIX}\]?|\({_FILE_PREFIX}\)?))?\Z"
     rf"|\[(?:{_NUMBER}(?:, ?(?:{_NUMBER})?){{0,5}}(?:\](?s:.)?)?)?\Z"
 )
-# What a web marker may follow, and be followed by. A list [N, M] must end its clause, so "[1, 2] as" is text.
+# What a web marker may not follow. A list [N, M] must also end its clause, so "[1, 2] as" is text.
 _NOT_BEFORE = frozenset("[,=(")
-_ENDS_CLAUSE = frozenset(".,;:!?)[")
+# Punctuation, in any script, that may follow a citation; the rest would make it a link, a word or a path.
+_NOT_AFTER = frozenset("-'/(]")
+_MARKDOWN_AFTER = frozenset("*_~<")
 # Inside code opened by a run of 1, 2 or 3+ backticks: what ends it, or a file marker.
 _CODE = {
     1: re.compile(rf"(?:(?<!`)`(?!`)|\n)|{_FILE}"),
@@ -188,6 +190,10 @@ class CitationRegistry:
         return "Sources:\n" + "\n".join(f"[{n}] {self.sources[n].title} {self.sources[n].url}" for n in numbers)
 
 
+def _ends_clause(char: str) -> bool:
+    return char in _MARKDOWN_AFTER or (category(char)[0] == "P" and char not in _NOT_AFTER)
+
+
 def _url_citation_titles(items: list[object]) -> dict[str, str]:
     titles: dict[str, str] = {}
     for item in items:
@@ -221,8 +227,11 @@ class CitationRewriter:
         self._code = 0
         # Where the last [N] left as text ends, so "[9][1]" and "x[1][2]" stay text whole.
         self._text_end = -1
-        # Whether the output since the last newline is only whitespace.
+        # Whether the output since the last newline is only whitespace, its last two characters, and where the
+        # last inserted link ends in it.
         self._line_start = True
+        self._tail = ""
+        self._link_end = -1
 
     @property
     def text(self) -> str:
@@ -268,15 +277,20 @@ class CitationRewriter:
         self._buf, self._start, self._offset = buf[keep:], end - keep, self._offset + keep
         return "".join(self._out[first_out:]), first_annotation
 
-    def _cites(self, match: re.Match[str]) -> bool:
-        """Whether a web marker reads as a citation, not a list, interval, index or numbered line."""
+    def _cites(self, match: re.Match[str]) -> bool | None:
+        """Whether a web marker reads as a citation, not a list, interval, index or numbered line. None when it
+        does and sits alone in parentheses, as in "([1])", which then wrap its links."""
         before = self._buf[match.start() - 1 : match.start()]
-        if self._line_start or (before.isascii() and before.isalnum()) or before in _NOT_BEFORE:
+        after = self._buf[match.end() : match.end() + 2]  # fewer only at the end of the answer, see _HOLD
+        if self._line_start or (before.isascii() and before.isalnum()):
             return False
         if before == "]" and self._offset + match.start() == self._text_end:
             return False
-        after = self._buf[match.end() : match.end() + 2]  # fewer only at the end of the answer, see _HOLD
-        if not after or after[0] in _ENDS_CLAUSE or after[0] in "\r\n":
+        if before == "(" and self._tail[:1].isspace() and after[:1] == ")":
+            return None
+        if before in _NOT_BEFORE and not (before == "," and self._out_len - 1 == self._link_end):
+            return False
+        if not after or after[0] in "\r\n" or _ends_clause(after[0]):
             return True
         if after[0] not in " \t" or after[1:] == "=":
             return False
@@ -285,16 +299,22 @@ class CitationRewriter:
     def _web(self, match: re.Match[str]) -> None:
         numbers = [int(n) for n in match["numbers"].split(",")]
         sources = [s for n in numbers if self._sources and (s := self._sources.sources.get(n))]
-        if not self._cites(match) or len(sources) < len(numbers):
+        cites = self._cites(match)
+        if cites is False or len(sources) < len(numbers):
             self._text_end = self._offset + match.end()
             self._emit(match[0])
             return
         for k, source in enumerate(sources):
-            if k or (self._out and not self._out[-1][-1].isspace()):
+            if cites is None:
+                if k:
+                    self._emit(", ")
+            elif k or (self._out and not self._out[-1][-1].isspace()):
                 self._emit(" ")
             # An escaped "&" cannot start a character reference.
             target = _LINK_ESCAPED.sub(lambda c: f"%{ord(c[0]):02X}", source.url).replace("&", "\\&")
-            link = f"([{link_label(source.url)}]({target}))"
+            link = f"[{link_label(source.url)}]({target})"
+            if cites:
+                link = f"({link})"
             self.annotations.append(
                 OpenAIResponseAnnotationCitation(
                     start_index=self._out_len,
@@ -304,6 +324,7 @@ class CitationRewriter:
                 )
             )
             self._emit(link)
+            self._link_end = self._out_len
 
     def _file(self, match: re.Match[str]) -> None:
         file_id = match["pipe"] or match["bracket"] or match["round"]
@@ -319,5 +340,6 @@ class CitationRewriter:
         if text:
             self._out.append(text)
             self._out_len += len(text)
+            self._tail = (self._tail + text)[-2:]
             line = text.rsplit("\n", 1)
             self._line_start = (len(line) == 2 or self._line_start) and (not line[-1] or line[-1].isspace())

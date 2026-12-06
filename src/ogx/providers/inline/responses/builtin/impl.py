@@ -151,6 +151,7 @@ class BuiltinResponsesImpl(Responses):
             citations_config=self.config.citations_config,
             trusted_mcp_url_prefixes=self.config.trusted_mcp_url_prefixes,
             uncapped_mcp_labels=self.config.uncapped_mcp_labels,
+            uncapped_mcp_list_timeout_seconds=self.config.uncapped_mcp_list_timeout_seconds,
         )
         await self.openai_responses_impl.initialize()
         for prefix in self.config.trusted_mcp_url_prefixes:

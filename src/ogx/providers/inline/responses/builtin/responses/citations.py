@@ -71,7 +71,9 @@ _EMBEDS_IPV4 = tuple(
     ipaddress.IPv6Network(network) for network in ("::/96", "::ffff:0:0/96", "::ffff:0:0:0/96", "64:ff9b::/96")
 )
 _NUMBER = r"[1-9][0-9]{0,3}"
-_LISTED_LINE = re.compile(r"^\[(?P<number>[1-9][0-9]{0,3})\] .*?(?P<url>\S+)$", re.MULTILINE)
+# The URL is the line's last word. Only a whitespace character ends the part before it, so a long line without
+# one is scanned once, not once per position as a lazy ".*?" would.
+_LISTED_LINE = re.compile(r"^\[(?P<number>[1-9][0-9]{0,3})\] (?:[^\n]*[^\S\n])?(?P<url>\S+)$", re.MULTILINE)
 _NUMBERS = rf"{_NUMBER}(?:, ?{_NUMBER}){{0,5}}"
 _FILE_ID = r"file-[A-Za-z0-9_-]{1,64}"
 # A file marker <|id|>, [id] or (id), with the space before it and any parentheses around it. It counts in code too.

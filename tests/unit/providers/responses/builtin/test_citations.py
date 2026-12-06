@@ -312,6 +312,14 @@ def test_hostile_urls_and_titles():
     assert sanitize_title("\u200b\u2066\u3164\ufe0f", AMP) == "example.com"
 
 
+def test_a_long_listed_line_is_read_in_linear_time():
+    registry = _registry()
+    lines = [f"[1] Title {PY}", f"[2] {DOCS}", "[1] " + "a" * 200_000 + " ", "[1] " + "a " * 100_000 + "x\t"]
+    started = time.perf_counter()
+    assert [registry.lists_shown(line) for line in lines] == [True, True, False, False]
+    assert time.perf_counter() - started < 0.5  # a quadratic scan takes minutes here
+
+
 @pytest.mark.parametrize("seed", range(5))
 def test_any_chunking_gives_the_same_answer(seed):
     rnd = random.Random(seed)

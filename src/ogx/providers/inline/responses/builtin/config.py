@@ -271,6 +271,13 @@ class BuiltinResponsesImplConfig(BaseModel):
         "max_infer_iters bounds the turns, so these calls are bounded by max_infer_iters times the calls per turn.",
     )
 
+    uncapped_mcp_list_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description="Timeout for listing the tools of an uncapped MCP server. On timeout or error the server is "
+        "left out and the response continues. Other MCP servers keep the client's own timeouts.",
+    )
+
     @field_validator("trusted_mcp_url_prefixes", "uncapped_mcp_labels", mode="before")
     @classmethod
     def drop_empty_entries(cls, v: Any) -> Any:

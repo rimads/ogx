@@ -146,6 +146,7 @@ class OpenAIResponsesImpl:
         memory_config: MemoryConfig | None = None,
         trusted_mcp_url_prefixes: list[str] | None = None,
         uncapped_mcp_labels: list[str] | None = None,
+        uncapped_mcp_list_timeout_seconds: float = 5.0,
     ):
         self.inference_api = inference_api
         self.tool_groups_api = tool_groups_api
@@ -164,6 +165,7 @@ class OpenAIResponsesImpl:
             trusted_mcp_url_prefixes=trusted_mcp_url_prefixes,
         )
         self.uncapped_mcp_labels = uncapped_mcp_labels or []
+        self.uncapped_mcp_list_timeout_seconds = uncapped_mcp_list_timeout_seconds
         self.prompts_api = prompts_api
         self.files_api = files_api
         self.connectors_api = connectors_api
@@ -1410,6 +1412,7 @@ class OpenAIResponsesImpl:
                 instructions=request.instructions,
                 max_tool_calls=request.max_tool_calls,
                 uncapped_mcp_labels=self.uncapped_mcp_labels,
+                uncapped_mcp_list_timeout_seconds=self.uncapped_mcp_list_timeout_seconds,
                 reasoning=request.reasoning,
                 max_output_tokens=request.max_output_tokens,
                 service_tier=request.service_tier,

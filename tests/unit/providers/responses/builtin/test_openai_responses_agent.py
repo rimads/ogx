@@ -4,6 +4,8 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
+import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -1573,3 +1575,52 @@ async def test_failed_call_to_uncapped_tool_returns_an_error_result(
     assert len(tool_messages) == 1
     assert result.status == "completed"
     assert _answer_text(result) == _ANSWER
+
+
+async def test_hanging_uncapped_server_is_dropped_after_the_list_timeout(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server, caplog
+):
+    """An uncapped server that never answers tools/list is dropped once the list timeout passes."""
+    openai_responses_impl.uncapped_mcp_list_timeout_seconds = 0.05
+
+    async def hang(**_kwargs):
+        await asyncio.sleep(30)
+
+    calc_server.list.side_effect = hang
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls([])
+
+    started = time.monotonic()
+    result = await _create_with_calc(openai_responses_impl)
+
+    assert time.monotonic() - started < 2
+    warnings = [r for r in caplog.records if "continuing without this server" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "'server_label': 'calc'" in warnings[0].getMessage()
+    assert "'timed_out': True" in warnings[0].getMessage()
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert _offered_tool_names(calls[0]) == ["web_search"]
+    assert result.status == "completed"
+    assert _answer_text(result) == _ANSWER
+
+
+@patch("ogx.providers.inline.responses.builtin.responses.streaming.validate_mcp_endpoint")
+async def test_list_timeout_does_not_apply_to_other_mcp_servers(
+    _mock_validate, openai_responses_impl, mock_inference_api, web_search_tool, calc_server
+):
+    """A server that is not uncapped keeps the client's own timeouts: a slow tools/list still completes."""
+    openai_responses_impl.uncapped_mcp_list_timeout_seconds = 0.01
+    tools = calc_server.list.return_value
+
+    async def slow(**_kwargs):
+        await asyncio.sleep(0.2)
+        return tools
+
+    calc_server.list.side_effect = slow
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls([])
+
+    result = await _create_with_calc(openai_responses_impl, server_label="docs")
+
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert sorted(_offered_tool_names(calls[0])) == ["run_calculator", "web_search"]
+    assert any(item.type == "mcp_list_tools" for item in result.output)
+    assert result.status == "completed"

@@ -4,6 +4,7 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
+import asyncio
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -414,6 +415,7 @@ class StreamingResponseOrchestrator:
         parallel_tool_calls: bool | None = None,
         max_tool_calls: int | None = None,
         uncapped_mcp_labels: list[str] | None = None,
+        uncapped_mcp_list_timeout_seconds: float = 5.0,
         reasoning: OpenAIResponseReasoning | None = None,
         max_output_tokens: int | None = None,
         service_tier: ServiceTier | None = None,
@@ -450,6 +452,7 @@ class StreamingResponseOrchestrator:
         self.max_tool_calls = max_tool_calls
         # MCP servers whose calls neither count toward nor are cut off by max_tool_calls
         self.uncapped_mcp_labels = set(uncapped_mcp_labels or [])
+        self.uncapped_mcp_list_timeout_seconds = uncapped_mcp_list_timeout_seconds
         self.reasoning = reasoning
         # An upper bound for the number of tokens that can be generated for a response
         self.max_output_tokens = max_output_tokens
@@ -2222,14 +2225,18 @@ class StreamingResponseOrchestrator:
 
             # TODO: follow semantic conventions for Open Telemetry tool spans
             # https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/#execute-tool-span
+            # Bound only uncapped servers: they ride on every request, and a hung one would stall them all.
+            # asyncio.timeout (not wait_for) keeps the MCP session's task groups in this task.
+            list_timeout = self.uncapped_mcp_list_timeout_seconds if self._is_uncapped_server(mcp_tool) else None
             with tracer.start_as_current_span("list_mcp_tools", attributes=attributes):
-                tool_defs = await list_mcp_tools(
-                    endpoint=mcp_tool.server_url,
-                    headers=mcp_tool.headers,
-                    authorization=mcp_tool.authorization,
-                    session_manager=session_manager,
-                    endpoint_pins=endpoint_pins,
-                )
+                async with asyncio.timeout(list_timeout):
+                    tool_defs = await list_mcp_tools(
+                        endpoint=mcp_tool.server_url,
+                        headers=mcp_tool.headers,
+                        authorization=mcp_tool.authorization,
+                        session_manager=session_manager,
+                        endpoint_pins=endpoint_pins,
+                    )
 
             # Create the MCP list tools message
             mcp_list_message = OpenAIResponseOutputMessageMCPListTools(
@@ -2282,7 +2289,8 @@ class StreamingResponseOrchestrator:
                     "Failed to list MCP tools, continuing without this server",
                     server_label=mcp_tool.server_label,
                     server_url=mcp_tool.server_url,
-                    error=str(e),
+                    timed_out=isinstance(e, TimeoutError),
+                    error=str(e) or type(e).__name__,
                 )
                 self.sequence_number += 1
                 yield OpenAIResponseObjectStreamResponseMcpListToolsFailed(sequence_number=self.sequence_number)

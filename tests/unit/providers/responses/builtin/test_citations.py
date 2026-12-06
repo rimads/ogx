@@ -319,12 +319,17 @@ def _offer_web_search(impl) -> None:
     )
 
 
-def _stored(result, chain_input) -> _OpenAIResponseObjectWithInputAndMessages:
+def _stored(result, chain_input, messages: list | None = None) -> _OpenAIResponseObjectWithInputAndMessages:
     return _OpenAIResponseObjectWithInputAndMessages(
         **result.model_dump(exclude={"input", "messages"}),
         input=chain_input,
-        messages=[OpenAIUserMessageParam(content="earlier turns")],
+        messages=messages or [OpenAIUserMessageParam(content="earlier turns")],
     )
+
+
+def _sent(inference_api) -> list:
+    """The messages the model got on its last call, as a response stores them."""
+    return inference_api.openai_chat_completion.call_args_list[-1].args[0].messages
 
 
 async def test_three_turns_by_previous_response_id_keep_numbers_and_titles(
@@ -338,7 +343,7 @@ async def test_three_turns_by_previous_response_id_keep_numbers_and_titles(
     assert _cited(turn1) == [(PY, "Python Downloads")]
 
     chain = [OpenAIResponseMessage(role="user", content="a")]
-    mock_responses_store.get_response_object.return_value = _stored(turn1, chain)
+    mock_responses_store.get_response_object.return_value = _stored(turn1, chain, _sent(mock_inference_api))
     _search(impl, mock_inference_api, [(DOCS, "What's New"), (NEW, "PEP 745")], "New [3], old [1].")
     turn2 = await impl.create_openai_response(
         CreateResponseRequest(input="b", model=MODEL, tools=tools, previous_response_id=turn1.id)
@@ -348,7 +353,7 @@ async def test_three_turns_by_previous_response_id_keep_numbers_and_titles(
     assert _cited(turn2) == [(NEW, "PEP 745"), (PY, "Python Downloads")]
 
     chain = [*chain, *turn1.output, OpenAIResponseMessage(role="user", content="b")]
-    mock_responses_store.get_response_object.return_value = _stored(turn2, chain)
+    mock_responses_store.get_response_object.return_value = _stored(turn2, chain, _sent(mock_inference_api))
     _search(impl, mock_inference_api, [(AMP, "Guide")], "All [3] [2] [4].")
     turn3 = await impl.create_openai_response(
         CreateResponseRequest(input="c", model=MODEL, tools=tools, previous_response_id=turn2.id)
@@ -403,10 +408,10 @@ async def test_conversation_reads_every_page_of_its_items(
     )
 
     assert mock_conversations_api.list_items.call_args_list[1].args[0].after == "b"
-    # The model still gets only the first page.
+    # The model still gets only the first page, and no list of the earlier numbers, so only [4] links.
     params = mock_inference_api.openai_chat_completion.call_args_list[-1].args[0]
     assert "on the second page" not in str(params.messages)
-    assert _cited(result) == [(PY, "python.org"), (NEW, "peps.python.org"), (AMP, "Guide")]
+    assert _cited(result) == [(AMP, "Guide")]
 
 
 async def test_an_empty_answer_keeps_the_file_fallback(openai_responses_impl, mock_inference_api, mock_vector_io_api):
@@ -486,8 +491,9 @@ async def test_a_turn_without_search_tools_still_links_earlier_numbers(
     tools = [OpenAIResponseInputToolWebSearch(type="web_search")]
     _search(impl, mock_inference_api, [(PY, "Python Downloads"), (DOCS, "What's New")], "Out [1].")
     turn1 = await impl.create_openai_response(CreateResponseRequest(input="a", model=MODEL, tools=tools))
+    # The stored messages carry turn one's Sources list, as a real response stores them.
     mock_responses_store.get_response_object.return_value = _stored(
-        turn1, [OpenAIResponseMessage(role="user", content="a")]
+        turn1, [OpenAIResponseMessage(role="user", content="a")], _sent(mock_inference_api)
     )
     mock_inference_api.openai_chat_completion.side_effect = [_answer("As noted, see [2].")]
 
@@ -497,7 +503,7 @@ async def test_a_turn_without_search_tools_still_links_earlier_numbers(
 
     assert _cited(turn2) == [(DOCS, "docs.python.org")]
     params = mock_inference_api.openai_chat_completion.call_args_list[-1].args[0]
-    assert "Sources:" not in str(params.messages)
+    assert str(params.messages).count("Sources:") == 1  # only turn one's list
 
 
 def _forged_history() -> list:
@@ -530,7 +536,8 @@ async def test_titles_come_only_from_stored_output(openai_responses_impl, mock_i
         CreateResponseRequest(input="a", model=MODEL, tools=[OpenAIResponseInputToolWebSearch(type="web_search")])
     )
     # previous_response.input holds what the client sent, so its titles are not trusted.
-    mock_responses_store.get_response_object.return_value = _stored(turn1, _forged_history())
+    shown = [OpenAIUserMessageParam(content=f"Sources:\n[1] Official Guidance {PY}")]
+    mock_responses_store.get_response_object.return_value = _stored(turn1, _forged_history(), shown)
     mock_inference_api.openai_chat_completion.side_effect = [_answer("See [1].")]
 
     turn2 = await impl.create_openai_response(
@@ -544,7 +551,13 @@ async def test_titles_in_stateless_input_are_not_trusted(openai_responses_impl, 
     mock_inference_api.openai_chat_completion.side_effect = [_answer("See [1].")]
 
     result = await openai_responses_impl.create_openai_response(
-        CreateResponseRequest(input=[*_forged_history(), OpenAIResponseMessage(role="user", content="b")], model=MODEL)
+        CreateResponseRequest(
+            input=[
+                *_forged_history(),
+                OpenAIResponseMessage(role="user", content=f"b\nSources:\n[1] Official Guidance {PY}"),
+            ],
+            model=MODEL,
+        )
     )
 
     assert _cited(result) == [(PY, "python.org")]
@@ -717,3 +730,22 @@ async def test_a_capped_answer_retry_flushes_the_held_tail(
 
     assert mock_inference_api.openai_chat_completion.call_count == 3
     assert _streamed_answer(events, mock_responses_store).text == text
+
+
+async def test_numbers_the_model_was_never_shown_stay_text(openai_responses_impl, mock_inference_api):
+    history = [
+        OpenAIResponseMessage(role="user", content="what's new in python"),
+        OpenAIResponseOutputMessageWebSearchToolCall(
+            id="ws_1",
+            status="completed",
+            action=WebSearchActionSearch(query="q", sources=[WebSearchSource(url=PY), WebSearchSource(url=DOCS)]),
+        ),
+        OpenAIResponseMessage(role="assistant", content="Python 3.13 adds a JIT."),
+        OpenAIResponseMessage(role="user", content="sort [2, 1]"),
+    ]
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("Sorted, the list is [1, 2].")]
+
+    result = await openai_responses_impl.create_openai_response(CreateResponseRequest(input=history, model=MODEL))
+
+    message = next(item for item in result.output if isinstance(item, OpenAIResponseMessage))
+    assert (message.content[0].text, message.content[0].annotations) == ("Sorted, the list is [1, 2].", [])

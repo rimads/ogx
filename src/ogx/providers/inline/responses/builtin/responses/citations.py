@@ -51,6 +51,7 @@ _TITLE_DROPPED = frozenset(
 
 _NUMERIC_LABEL = re.compile(r"0x[0-9a-f]*|\d+")
 _NUMBER = r"[1-9][0-9]{0,3}"
+_LISTED_LINE = re.compile(r"^\[(?P<number>[1-9][0-9]{0,3})\] .*?(?P<url>\S+)$", re.MULTILINE)
 _NUMBERS = rf"{_NUMBER}(?:, ?{_NUMBER}){{0,5}}"
 _FILE_ID = r"file-[A-Za-z0-9_-]{1,64}"
 # A file marker <|id|>, [id] or (id), with the space before it and any parentheses around it. It counts in code too.
@@ -148,13 +149,14 @@ class CitationRegistry:
 
     file_search labels its chunks [1], [2], ... in each search until the conversation has a web number. From then
     on its labels start above every number shown so far, and new web numbers always do, so no number names two
-    things.
+    things. Only numbers listed to the model in this request are cited; the rest only keep the count.
     """
 
     def __init__(self) -> None:
         self.numbers: dict[str, int] = {}
         self.sources: dict[int, WebSource] = {}
         self.shown = 0
+        self.listed: set[int] = set()
 
     def label_chunks(self, count: int) -> int:
         """The first of the labels for one search's count chunks."""
@@ -162,16 +164,33 @@ class CitationRegistry:
         self.shown = max(self.shown, first + count - 1)
         return first
 
-    def add(self, url: object, title: object) -> int | None:
+    def add(self, url: object, title: object, listed: bool = True) -> int | None:
+        """The number of url, which a search of this request lists to the model unless listed is False."""
         if (checked := valid_url(url)) is None:
             return None
         number = self.numbers.get(checked)
         if number is None:
             number = self.numbers[checked] = self.shown = self.shown + 1
-        elif self.sources[number].title != link_label(checked):
+        if listed:
+            self.listed.add(number)
+        if number in self.sources and self.sources[number].title != link_label(checked):
             return number  # the first real title stays; a domain fallback gives way to one
         self.sources[number] = WebSource(checked, sanitize_title(title, checked))
         return number
+
+    def mark_listed(self, messages: Iterable[object]) -> None:
+        """Mark the numbers that the messages sent to the model list as "[N] title url"."""
+        for message in messages:
+            content = getattr(message, "content", None)
+            parts = [content] if isinstance(content, str) else [getattr(p, "text", None) for p in content or []]
+            for text in parts:
+                for line in _LISTED_LINE.finditer(text if isinstance(text, str) else ""):
+                    number = int(line["number"])
+                    if (source := self.sources.get(number)) and source.url == line["url"]:
+                        self.listed.add(number)
+
+    def cited(self, number: int) -> WebSource | None:
+        return self.sources.get(number) if number in self.listed else None
 
     def replay(self, items: Iterable[object], stored: bool) -> None:
         """Number the sources of earlier web_search_call items, and the chunks of earlier file_search_call items
@@ -186,7 +205,7 @@ class CitationRegistry:
                 item.action, WebSearchActionSearch
             ):
                 for source in item.action.sources or []:
-                    self.add(source.url, titles.get(source.url))
+                    self.add(source.url, titles.get(source.url), listed=False)
 
     def source_list(self, numbers: Iterable[int]) -> str:
         return "Sources:\n" + "\n".join(f"[{n}] {self.sources[n].title} {self.sources[n].url}" for n in numbers)
@@ -305,7 +324,7 @@ class CitationRewriter:
 
     def _web(self, match: re.Match[str]) -> None:
         numbers = [int(n) for n in match["numbers"].split(",")]
-        sources = [s for n in numbers if self._sources and (s := self._sources.sources.get(n))]
+        sources = [s for n in numbers if self._sources and (s := self._sources.cited(n))]
         cites = self._cites(match)
         if cites is False or len(sources) < len(numbers):
             self._text_end = self._offset + match.end()

@@ -1390,6 +1390,9 @@ class OpenAIResponsesImpl:
         # Structured outputs
         response_format = await convert_response_text_to_chat_response_format(text)
 
+        if citations:
+            citations.mark_listed(messages)
+
         ctx = ChatCompletionContext(
             model=request.model,
             messages=messages,

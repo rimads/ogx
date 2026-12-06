@@ -9,7 +9,9 @@ import random
 import pytest
 from openai.types.chat.chat_completion_chunk import ChatCompletionChunk, Choice, ChoiceDelta
 
+from ogx.providers.inline.responses.builtin.config import CitationsConfig
 from ogx.providers.inline.responses.builtin.responses.citations import (
+    CITATION_INSTRUCTION,
     CitationRegistry,
     CitationRewriter,
     link_label,
@@ -503,3 +505,46 @@ async def test_titles_in_stateless_input_are_not_trusted(openai_responses_impl, 
     )
 
     assert _cited(result) == [(PY, "python.org")]
+
+
+async def test_off_leaves_answers_and_chunk_labels_alone(
+    openai_responses_impl, mock_inference_api, mock_responses_store, mock_vector_io_api
+):
+    impl = openai_responses_impl
+    impl.citations_config = CitationsConfig(web_search="off")
+    _offer_web_search(impl)
+    tools = [
+        OpenAIResponseInputToolWebSearch(type="web_search"),
+        OpenAIResponseInputToolFileSearch(type="file_search", vector_store_ids=["vs_1"]),
+    ]
+    _search(impl, mock_inference_api, [(PY, "P"), (DOCS, "D")], "Out [1].")
+    turn1 = await impl.create_openai_response(CreateResponseRequest(input="a", model=MODEL, tools=tools))
+
+    tool_message = _tool_message(mock_inference_api)
+    assert "Sources:" not in tool_message and CITATION_INSTRUCTION not in tool_message
+    message = next(item for item in turn1.output if isinstance(item, OpenAIResponseMessage))
+    assert message.content[0].text == "Out [1]." and message.content[0].annotations == []
+
+    mock_responses_store.get_response_object.return_value = _stored(
+        turn1, [OpenAIResponseMessage(role="user", content="a")]
+    )
+    mock_vector_io_api.openai_search_vector_store.return_value = VectorStoreSearchResponsePage(
+        search_query=["q"],
+        has_more=False,
+        data=[
+            VectorStoreSearchResponse(
+                file_id="file-abc", filename="a.pdf", score=0.9, content=[VectorStoreContent(type="text", text="c")]
+            )
+        ],
+    )
+    mock_inference_api.openai_chat_completion.side_effect = [
+        fake_stream("file_search_tool_call_completion.yaml"),
+        _answer("Done."),
+    ]
+    await impl.create_openai_response(
+        CreateResponseRequest(input="b", model=MODEL, tools=tools, previous_response_id=turn1.id)
+    )
+
+    params = mock_inference_api.openai_chat_completion.call_args_list[-1].args[0]
+    tool = next(m for m in reversed(params.messages) if getattr(m, "role", None) == "tool")
+    assert "[1] document_id: file-abc" in "".join(part.text for part in tool.content)

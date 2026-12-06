@@ -641,3 +641,22 @@ async def test_a_page_action_gets_no_numbers(openai_responses_impl, mock_inferen
     assert _cited(result) == []
     message = next(item for item in result.output if isinstance(item, OpenAIResponseMessage))
     assert message.content[0].text == "It says so [1]."
+
+
+@pytest.mark.parametrize(
+    "retry,text",
+    [
+        (["Answer [2", "]."], f"Out {_link(PY, 'python.org')} \n\nAnswer {_link(DOCS, 'docs.python.org')}."),
+        # The retry writes markup too, so the answer ends on a held [2].
+        (["Answer [2", "]<tool_call>"], f"Out {_link(PY, 'python.org')} \n\nAnswer {_link(DOCS, 'docs.python.org')}"),
+    ],
+    ids=["retry_answers", "retry_ends_at_markup"],
+)
+async def test_a_capped_answer_retry_flushes_the_held_tail(
+    openai_responses_impl, mock_inference_api, mock_responses_store, retry, text
+):
+    capped = _chunks(["Out [1", '] <tool_call>{"name": "web_search"}'])
+    events = await _stream(openai_responses_impl, mock_inference_api, [capped, _chunks(retry)], max_tool_calls=1)
+
+    assert mock_inference_api.openai_chat_completion.call_count == 3
+    assert _streamed_answer(events, mock_responses_store).text == text

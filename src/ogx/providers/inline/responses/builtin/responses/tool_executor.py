@@ -7,7 +7,7 @@
 import asyncio
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from opentelemetry import trace
@@ -21,6 +21,8 @@ from ogx_api import (
     OpenAIChatCompletionContentPartTextParam,
     OpenAIChatCompletionToolCall,
     OpenAIImageURL,
+    OpenAIMessageParam,
+    OpenAIResponseInput,
     OpenAIResponseInputToolFileSearch,
     OpenAIResponseInputToolMCP,
     OpenAIResponseInputToolWebSearch,
@@ -35,6 +37,7 @@ from ogx_api import (
     OpenAIResponseObjectStreamResponseWebSearchCallSearching,
     OpenAIResponseOutputMessageFileSearchToolCall,
     OpenAIResponseOutputMessageFileSearchToolCallResults,
+    OpenAIResponseOutputMessageFunctionToolCall,
     OpenAIResponseOutputMessageWebSearchToolCall,
     OpenAISearchVectorStoreRequest,
     OpenAIToolMessageParam,
@@ -49,6 +52,7 @@ from ogx_api import (
     WebSearchSource,
 )
 
+from .citations import REPLAYED_WEB_CALLS, CitationRegistry, escape_markers
 from .types import ChatCompletionContext, ToolExecutionResult
 
 logger = get_logger(name=__name__, category="agents::builtin")
@@ -115,6 +119,41 @@ def _wrap_untrusted_tool_output(msg_content: str | list[Any]) -> str | list[Any]
         else:
             wrapped.append(part)
     return wrapped
+
+
+def show_replayed_web_calls(
+    items: str | list[OpenAIResponseInput], messages: list[OpenAIMessageParam], citations: CitationRegistry
+) -> None:
+    """Show the model the outputs of web calls a client replays like live ones: each page under its number, and
+    wrapped as untrusted. Outputs wrapped already, as in stored messages, are left alone."""
+    if isinstance(items, str):
+        return
+    web_calls = {
+        item.call_id
+        for item in items
+        if isinstance(item, OpenAIResponseOutputMessageFunctionToolCall) and item.name in REPLAYED_WEB_CALLS
+    }
+    for i, message in enumerate(messages):
+        if not isinstance(message, OpenAIToolMessageParam) or message.tool_call_id not in web_calls:
+            continue
+        content = message.content
+        texts = [content] if isinstance(content, str) else [part.text for part in content]
+        if any(text.startswith(_UNTRUSTED_TOOL_OUTPUT_HEADER) for text in texts):
+            continue
+        shown = _map_text(content, lambda text: citations.number_replayed(escape_markers(text)))
+        messages[i] = message.model_copy(update={"content": _wrap_untrusted_tool_output(shown)})
+
+
+def _map_text(content: str | list[Any], change: Callable[[str], str]) -> str | list[Any]:
+    """content with change applied to its text, a string or each text part."""
+    if isinstance(content, str):
+        return change(content)
+    return [
+        part.model_copy(update={"text": change(part.text)})
+        if isinstance(part, OpenAIChatCompletionContentPartTextParam)
+        else part
+        for part in content
+    ]
 
 
 class ToolExecutor:
@@ -227,6 +266,7 @@ class ToolExecutor:
         self,
         query: str,
         response_file_search_tool: OpenAIResponseInputToolFileSearch,
+        citations: CitationRegistry | None = None,
     ) -> ToolInvocationResult:
         """Execute file search using vector_stores.search API with filters support."""
         search_results = []
@@ -291,6 +331,7 @@ class ToolExecutor:
         content_items.append(TextContentItem(text=header_template.format(num_chunks=len(search_results))))
 
         unique_files = set()
+        first_label = citations.label_chunks(len(search_results)) if citations else 1
         for i, result_item in enumerate(search_results):
             chunk_text = result_item.content[0].text if result_item.content else ""
             # Get file_id from attributes if result_item.file_id is empty
@@ -302,7 +343,7 @@ class ToolExecutor:
                 metadata_text += f", attributes: {result_item.attributes}"
 
             text_content = chunk_annotation_template.format(
-                index=i + 1, metadata_text=metadata_text, file_id=file_id, chunk_text=chunk_text
+                index=first_label + i, metadata_text=metadata_text, file_id=file_id, chunk_text=chunk_text
             )
             content_items.append(TextContentItem(text=text_content))
             unique_files.add(file_id)
@@ -322,9 +363,9 @@ class ToolExecutor:
         )
 
         # handling missing attributes for old versions
-        # Iterate in descending score order so that when a model doesn't cite inline and
-        # extract_citations_from_text falls back to a single file, it picks the most relevant
-        # one: dict insertion order determines which file_id lands first.
+        # Iterate in descending score order so that when a model doesn't cite inline and the
+        # citation rewriter falls back to a single file, it picks the most relevant one: dict
+        # insertion order determines which file_id lands first.
         citation_files = {}
         for result in sorted(search_results, key=lambda r: r.score, reverse=True):
             file_id = result.file_id
@@ -477,6 +518,7 @@ class ToolExecutor:
                         result = await self._execute_file_search_via_vector_store(
                             query=query,
                             response_file_search_tool=response_file_search_tool,
+                            citations=ctx.citations,
                         )
             elif function_name == "web_search":
                 if ctx.response_tools:
@@ -583,6 +625,7 @@ class ToolExecutor:
 
         # Build output message
         message: Any
+        cited: dict[int, None] = {}
         if mcp_tool_to_server and function.name in mcp_tool_to_server:
             from ogx_api import (
                 OpenAIResponseOutputMessageMCPCall,
@@ -617,11 +660,16 @@ class ToolExecutor:
                     # Only typed objects are trusted; a dict falls back to search rather than risk parsing.
                     if isinstance(provider_action, WebSearchActionOpenPage | WebSearchActionFind):
                         message.action = provider_action
+                        # A page gets a number only if a search, live or replayed, already showed it.
+                        if ctx.citations and (number := ctx.citations.shown_number(provider_action.url)):
+                            cited[number] = None
                     else:
                         sources = []
                         for source in metadata.get("sources", []):
                             if "url" in source:
                                 sources.append(WebSearchSource(url=source["url"]))
+                                if ctx.citations and (number := ctx.citations.add(source["url"], source.get("title"))):
+                                    cited[number] = None
                         query = metadata.get("query", tool_kwargs.get("query", ""))
                         message.action = WebSearchActionSearch(
                             query=query,
@@ -683,6 +731,15 @@ class ToolExecutor:
                 msg_content = content_list
             else:
                 raise ValueError(f"Unknown result content type: {type(result_content)}")
+            if function.name == "web_search" and ctx is not None and ctx.citations:
+                msg_content = _map_text(msg_content, escape_markers)
+            listed = (
+                ctx.citations.source_list(cited)
+                if cited and ctx.citations and ctx.response_format.type == "text"
+                else ""
+            )
+            if listed:
+                msg_content = _append_text(msg_content, listed)
             if function.name in _UNTRUSTED_CONTENT_TOOL_NAMES:
                 msg_content = _wrap_untrusted_tool_output(msg_content)
             # OpenAIToolMessageParam accepts str | list[TextParam] but we may have images
@@ -693,3 +750,9 @@ class ToolExecutor:
             input_message = OpenAIToolMessageParam(content=text, tool_call_id=tool_call_id)
 
         return message, input_message
+
+
+def _append_text(content: str | list[Any], text: str) -> str | list[Any]:
+    if isinstance(content, str):
+        return f"{content}\n\n{text}"
+    return [*content, OpenAIChatCompletionContentPartTextParam(text=text)]

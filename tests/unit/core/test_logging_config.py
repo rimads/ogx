@@ -265,3 +265,28 @@ class TestLoggingConfigIntegration:
         # Assert - pre-existing loggers must now reflect the updated level
         assert logging.getLogger("test.preexisting.auth").level == logging.DEBUG
         assert logging.getLogger("test.preexisting.server").level == logging.DEBUG
+
+
+class TestUvicornLoggerLevels:
+    """uvicorn's loggers follow the "server" category, so OGX_LOGGING can silence the access log."""
+
+    def test_uvicorn_loggers_default_to_info(self, monkeypatch):
+        monkeypatch.delenv("OGX_LOGGING", raising=False)
+        setup_logging()
+
+        for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+            assert logging.getLogger(name).level == logging.INFO
+
+    def test_all_critical_silences_the_access_log(self):
+        with patch.dict(os.environ, {"OGX_LOGGING": "all=critical"}):
+            setup_logging()
+
+        for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+            assert logging.getLogger(name).level == logging.CRITICAL
+        assert not logging.getLogger("uvicorn.access").isEnabledFor(logging.INFO)
+
+    def test_server_category_sets_uvicorn_level(self):
+        setup_logging({"server": logging.WARNING})
+
+        assert logging.getLogger("uvicorn.access").level == logging.WARNING
+        assert logging.getLogger("uvicorn.error").level == logging.WARNING

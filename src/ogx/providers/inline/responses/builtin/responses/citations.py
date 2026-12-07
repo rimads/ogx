@@ -12,6 +12,7 @@ that link. file_search keeps its `<|file-id|>` markers, which the same pass remo
 """
 
 import ipaddress
+import json
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
@@ -265,7 +266,7 @@ class CitationRegistry:
         return self.sources.get(number) if number in self.listed else None
 
     def replay(self, items: Iterable[object], stored: bool) -> None:
-        """Number the sources of earlier web_search_call items, and of web calls a client replays as function_call
+        """Number the sources of earlier web_search_call items, and of searches a client replays as function_call
         items with their outputs, and the chunks of earlier file_search_call items (one result per chunk). Only
         stored items, the server's own output, give titles, from their url_citations; a client can send any
         title."""
@@ -276,6 +277,9 @@ class CitationRegistry:
         }
         for item in items:
             if isinstance(item, OpenAIResponseOutputMessageFunctionToolCall) and item.name in REPLAYED_WEB_CALLS:
+                # As live, a page read only shows a number a search gave its URL; number_replayed shows it.
+                if _is_page_read(item):
+                    continue
                 for url in replayed_urls(outputs.get(item.call_id)):
                     self.add(url, None, listed=False)
             elif isinstance(item, OpenAIResponseOutputMessageFileSearchToolCall):
@@ -302,6 +306,23 @@ _PAGE_MARKER = re.compile(rf"\[(?P<numbers>{_NUMBERS})\]")
 def escape_markers(text: str) -> str:
     """text with every [N] or [N, M] it holds in fullwidth brackets, so page text cannot cite a source."""
     return _PAGE_MARKER.sub(lambda m: f"\uff3b{m['numbers']}\uff3d", text)
+
+
+def _is_page_read(call: OpenAIResponseOutputMessageFunctionToolCall) -> bool:
+    """Whether a replayed web call read a page rather than searched: web_open, or arguments with a "url"."""
+    if call.name == "web_open":
+        return True
+    arguments = _json_object(call.arguments)
+    return arguments is not None and "url" in arguments
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    """text parsed as a JSON object, else None. Replayed arguments come from the client."""
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):  # RecursionError: deeply nested input
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def replayed_urls(output: object) -> list[str]:

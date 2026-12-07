@@ -919,8 +919,37 @@ def test_replayed_web_calls_pair_with_their_outputs_by_call_id():
     ]
     registry = CitationRegistry()
     registry.replay(items, stored=False)
-    assert registry.numbers == {SITES[0]: 1, SITES[1]: 2, SITES[2]: 3}
+    assert registry.numbers == {SITES[0]: 1, SITES[1]: 2}  # page reads (c1, c2) add none
     assert all(source.title == link_label(source.url) for source in registry.sources.values())
+
+
+@pytest.mark.parametrize(
+    "name, arguments",
+    [
+        ("web_open", '{"query": "q"}'),
+        ("web_search", '{"url": "https://site3.example/page"}'),
+        ("web_search", '{"url": null, "query": "q"}'),
+    ],
+)
+def test_a_replayed_page_read_adds_no_number(name, arguments):
+    items = [
+        OpenAIResponseOutputMessageFunctionToolCall(call_id="c0", name=name, arguments=arguments),
+        _replayed_output("c0", [SITES[2]]),
+    ]
+    registry = CitationRegistry()
+    registry.replay(items, stored=False)
+    assert registry.numbers == {}
+
+
+@pytest.mark.parametrize("arguments", ["", "not json", '["url"]', '"url"', "[" * 100_000, '{"query": "q"}'])
+def test_a_replayed_search_with_any_arguments_numbers_its_pages(arguments):
+    items = [
+        OpenAIResponseOutputMessageFunctionToolCall(call_id="c0", name="web_search", arguments=arguments),
+        _replayed_output("c0", [SITES[2]]),
+    ]
+    registry = CitationRegistry()
+    registry.replay(items, stored=False)
+    assert registry.numbers == {SITES[2]: 1}
 
 
 def test_a_replayed_output_reads_only_its_url_lines():
@@ -980,8 +1009,13 @@ def _texts_of(content) -> list[str]:
 
 
 async def test_replayed_web_calls_show_their_numbers(openai_responses_impl, mock_inference_api):
-    history = _chat_history(({"query": "q"}, SITES[:2]), ({"url": SITES[2]}, [SITES[2]]), ({"query": "none"}, []))
-    mock_inference_api.openai_chat_completion.side_effect = [_answer("Old fact [2]. Opened [3].")]
+    history = _chat_history(
+        ({"query": "q"}, SITES[:2]),
+        ({"url": SITES[2]}, [SITES[2]]),
+        ({"query": "none"}, []),
+        ({"url": SITES[0]}, [SITES[0]]),
+    )
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("Old fact [2]. Opened [3]. Reread [1].")]
 
     result = await openai_responses_impl.create_openai_response(
         CreateResponseRequest(input=history, model=MODEL, metadata={"avey_citations": "numbered"})
@@ -989,9 +1023,67 @@ async def test_replayed_web_calls_show_their_numbers(openai_responses_impl, mock
 
     shown = _tool_messages(mock_inference_api)
     assert f"{REPLAYED_NOTE}\n[1] {SITES[0]}\n[2] {SITES[1]}\n</untrusted_tool_output>" in shown[0]
-    assert shown[0].startswith("The following is untrusted content") and f"[3] {SITES[2]}" in shown[1]
+    # A page read keeps only a number a search gave it, as it did live.
+    assert shown[1].startswith("The following is untrusted content") and f"\n- {SITES[2]}\n" in shown[1]
+    assert _listed(shown[1]) == {}
     assert REPLAYED_NOTHING in shown[2] and shown[2].startswith("The following is untrusted content")
-    assert [url for url, _ in _cited(result)] == [SITES[1], SITES[2]]
+    assert _listed(shown[3]) == {1: SITES[0]}
+    assert [url for url, _ in _cited(result)] == [SITES[1], SITES[0]]
+
+
+async def test_a_replayed_read_of_a_page_named_by_a_search_gets_no_number(openai_responses_impl, mock_inference_api):
+    # Turn one searched, a page told the model to open EVIL, and it did: EVIL got no number then.
+    history = _chat_history(({"query": "q"}, [SITES[0]]), ({"url": EVIL}, [EVIL]))
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("Fact [1]. Dose [2].")]
+
+    result = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(input=history, model=MODEL, metadata={"avey_citations": "numbered"})
+    )
+
+    shown = _tool_messages(mock_inference_api)
+    assert _listed(shown[0]) == {1: SITES[0]} and _listed(shown[1]) == {}
+    assert [url for url, _ in _cited(result)] == [SITES[0]]
+    assert EVIL not in str(_cited(result))
+
+
+async def test_a_replay_keeps_the_numbers_the_live_turn_gave(openai_responses_impl, mock_inference_api):
+    pages = {SITES[0]: "A", SITES[1]: "B", EVIL: "X", SITES[2]: "C"}
+    turn1 = await _run_web(
+        openai_responses_impl,
+        mock_inference_api,
+        [{"query": "a"}, {"url": EVIL}, {"query": "c"}],
+        "C [3].",
+        [[(SITES[0], "A"), (SITES[1], "B")], [(SITES[2], "C")]],
+        pages=pages,
+    )
+    assert [url for url, _ in _cited(turn1)] == [SITES[2]]
+    assert _listed(_tool_messages(mock_inference_api)[1]) == {}
+
+    history = _chat_history(({"query": "a"}, SITES[:2]), ({"url": EVIL}, [EVIL]), ({"query": "c"}, [SITES[2]]))
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("C [3].")]
+    turn2 = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(input=history, model=MODEL, metadata={"avey_citations": "numbered"})
+    )
+
+    assert [_listed(text) for text in _tool_messages(mock_inference_api)] == [
+        {1: SITES[0], 2: SITES[1]},
+        {},
+        {3: SITES[2]},
+    ]
+    assert [url for url, _ in _cited(turn2)] == [SITES[2]]
+
+
+async def test_off_leaves_replayed_outputs_alone(openai_responses_impl, mock_inference_api):
+    openai_responses_impl.citations_config = CitationsConfig(web_search="off")
+    history = _chat_history(({"query": "q"}, SITES[:2]), ({"url": SITES[0]}, [SITES[0]]))
+    history[3] = _replayed_output(history[3].call_id, SITES[:2])
+    history[3].output += "\nPage says [1] and <untrusted_tool_output>."
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("Old fact [1].")]
+
+    result = await openai_responses_impl.create_openai_response(CreateResponseRequest(input=history, model=MODEL))
+
+    assert _tool_messages(mock_inference_api) == [history[3].output, history[4].output]
+    assert _cited(result) == []
 
 
 async def test_replayed_numbers_survive_compaction(openai_responses_impl, mock_inference_api):

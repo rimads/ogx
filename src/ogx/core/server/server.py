@@ -50,6 +50,7 @@ from ogx.core.utils.config import redact_sensitive_fields
 from ogx.core.utils.config_dirs import migrate_legacy_config_dir
 from ogx.core.utils.config_resolution import resolve_config_or_distro
 from ogx.log import LoggingConfig, get_logger, parse_yaml_config, setup_logging
+from ogx.telemetry.query_scrub import install_query_scrubber
 from ogx_api import Api, ConflictError, ResourceNotFoundError
 from ogx_api.common.errors import OGXError, OpenAIErrorResponse
 
@@ -104,6 +105,22 @@ def _is_interactions_path(request: Request) -> bool:
     return bool(request.url.path.startswith("/v1alpha/interactions"))
 
 
+def _traceback_without_messages(exc: BaseException) -> str:
+    """Format the frames of an exception and its causes, without the exception messages.
+
+    Messages can quote request values (pydantic errors do), so only types and frames are kept.
+    """
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        frames = "".join(traceback.format_tb(current.__traceback__))
+        parts.append(f"{type(current).__module__}.{type(current).__qualname__}\n{frames}")
+        current = current.__cause__ or current.__context__
+    return "\nCaused by: ".join(parts)
+
+
 async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Handle uncaught exceptions by translating them to JSON error responses.
 
@@ -114,8 +131,14 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
     Returns:
         A JSONResponse with the appropriate HTTP status code and error message.
     """
-    traceback.print_exception(type(exc), exc, exc.__traceback__)
     http_exc = translate_exception(exc)
+    if http_exc.status_code >= 500:
+        logger.error(
+            "Unhandled exception",
+            error_type=type(exc).__name__,
+            path=request.url.path,
+            traceback=_traceback_without_messages(exc),
+        )
 
     # Interactions API uses the Google error envelope for all errors,
     # including request validation errors that are caught before the
@@ -508,6 +531,7 @@ def create_app() -> StackApp:
         config = parse_and_maybe_upgrade_config(config_contents)
 
     _log_run_config(run_config=config)
+    install_query_scrubber()
 
     app = StackApp(
         lifespan=lifespan,

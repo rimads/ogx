@@ -362,6 +362,17 @@ class ContextLengthExceededError(OGXError):
     code = "context_length_exceeded"
 
 
+class InvalidPromptError(OGXError):
+    """Raised when the model rejects the prompt itself (an upstream 4xx).
+
+    Maps to HTTP 400 Bad Request with OpenAI's ``invalid_prompt`` code, as the streaming
+    ``response.failed`` event already reports it.
+    """
+
+    status_code: httpx2.codes = httpx2.codes.BAD_REQUEST
+    code = "invalid_prompt"
+
+
 class InternalServerError(OGXError):
     """
     A generic server side error that is not caused by the user's request. Sensitive data

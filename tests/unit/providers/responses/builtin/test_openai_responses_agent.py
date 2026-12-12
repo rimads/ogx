@@ -24,6 +24,7 @@ from ogx.providers.inline.responses.builtin.responses.streaming import (
 from ogx_api import (
     ContextLengthExceededError,
     InternalServerError,
+    InvalidPromptError,
     OpenAIChatCompletionChunkWithReasoning,
     OpenAISystemMessageParam,
     OpenAIUserMessageParam,
@@ -182,6 +183,46 @@ async def test_context_length_failure_raises_a_400_in_non_streaming_mode(openai_
 
     assert str(exc_info.value) == message
     assert exc_info.value.status_code == 400
+
+
+async def test_invalid_prompt_failure_raises_a_coded_400_in_non_streaming_mode(openai_responses_impl):
+    """A prompt the model rejected (an upstream 4xx) is a coded 400 with the model's message.
+
+    Streaming reports the same failure as response.failed with invalid_prompt.
+    """
+    model = "meta-llama/Llama-3.1-8B-Instruct"
+    message = "The input (70001 tokens) is longer than the model's context length (65536 tokens)."
+
+    failed_response = OpenAIResponseObject(
+        created_at=1,
+        id="resp_invalid_prompt_nonstream",
+        model=model,
+        output=[],
+        status="failed",
+        error=OpenAIResponseError(code="invalid_prompt", message=message),
+        store=False,
+    )
+
+    class FakeOrchestrator:
+        def __init__(self, *, ctx, **_kwargs):
+            self.ctx = ctx
+            self.final_messages = None
+
+        async def create_response(self):
+            yield OpenAIResponseObjectStreamResponseFailed(response=failed_response, sequence_number=0)
+
+    with patch(
+        "ogx.providers.inline.responses.builtin.responses.openai_responses.StreamingResponseOrchestrator",
+        FakeOrchestrator,
+    ):
+        with pytest.raises(InvalidPromptError) as exc_info:
+            await openai_responses_impl.create_openai_response(
+                CreateResponseRequest(input="Hello", model=model, stream=False, store=False)
+            )
+
+    assert str(exc_info.value) == message
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.code == "invalid_prompt"
 
 
 def test_response_object_incomplete_details_null_when_completed():

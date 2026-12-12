@@ -51,6 +51,7 @@ from ogx_api import (
     Inference,
     InternalServerError,
     InvalidParameterError,
+    InvalidPromptError,
     ListItemsRequest,
     ListOpenAIResponseInputItem,
     ListOpenAIResponseObject,
@@ -1060,7 +1061,7 @@ class OpenAIResponsesImpl:
                         # Surface the provider message — it may be actionable (e.g. wrong tool-call-parser,
                         # context window exceeded). Use the error code to pick the right HTTP status.
                         if error_code == "invalid_prompt":
-                            raise InvalidParameterError("model", request.model, error_message)
+                            raise InvalidPromptError(error_message)
                         if error_code == "context_length_exceeded":
                             raise ContextLengthExceededError(error_message)
                         raise InternalServerError(error_message)

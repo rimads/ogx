@@ -1233,9 +1233,13 @@ class StreamingResponseOrchestrator:
         server = self.mcp_tool_to_server.get(name) if name else None
         return server is not None and self._is_uncapped_server(server)
 
+    def _has_uncapped_label(self, server: OpenAIResponseInputToolMCP) -> bool:
+        # Enough to soft-fail a listing; dropping a server never grants a caller anything.
+        return server.server_label in self.uncapped_mcp_labels
+
     def _is_uncapped_server(self, server: OpenAIResponseInputToolMCP) -> bool:
         # The label alone is caller-chosen; the trusted server_url ties it to an operator-run server.
-        if server.server_label not in self.uncapped_mcp_labels or not server.server_url:
+        if not self._has_uncapped_label(server) or not server.server_url:
             return False
         return matches_trusted_url_prefix(server.server_url, self.tool_executor.trusted_mcp_url_prefixes)
 
@@ -2257,9 +2261,9 @@ class StreamingResponseOrchestrator:
 
             # TODO: follow semantic conventions for Open Telemetry tool spans
             # https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/#execute-tool-span
-            # Bound only uncapped servers: they ride on every request, and a hung one would stall them all.
+            # Bound only servers with a listed label: they ride on every request, and a hung one would stall them all.
             # asyncio.timeout (not wait_for) keeps the MCP session's task groups in this task.
-            list_timeout = self.uncapped_mcp_list_timeout_seconds if self._is_uncapped_server(mcp_tool) else None
+            list_timeout = self.uncapped_mcp_list_timeout_seconds if self._has_uncapped_label(mcp_tool) else None
             with tracer.start_as_current_span("list_mcp_tools", attributes=attributes):
                 async with asyncio.timeout(list_timeout):
                     tool_defs = await list_mcp_tools(
@@ -2315,8 +2319,8 @@ class StreamingResponseOrchestrator:
                 yield stream_event
 
         except Exception as e:
-            if tool_defs is None and self._is_uncapped_server(mcp_tool):
-                # Operator-added tools ride along on every request; one being down must not fail them all.
+            if tool_defs is None and self._has_uncapped_label(mcp_tool):
+                # By label alone, so a server_url outside the trusted prefix (e.g. a mismatched port) also degrades.
                 logger.warning(
                     "Failed to list MCP tools, continuing without this server",
                     server_label=mcp_tool.server_label,

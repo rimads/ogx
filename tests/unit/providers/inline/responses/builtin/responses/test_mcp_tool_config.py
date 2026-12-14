@@ -53,6 +53,26 @@ def test_none_entries_are_dropped():
 
 
 @pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("calc", ["calc"]),
+        ("calc,medret", ["calc", "medret"]),
+        (" calc , medret ,", ["calc", "medret"]),
+        (",", []),
+    ],
+)
+def test_uncapped_label_env_var_takes_a_comma_separated_list(monkeypatch, value, expected):
+    monkeypatch.setenv("OGX_UNCAPPED_MCP_LABEL", value)
+    config = BuiltinResponsesImplConfig(**replace_env_vars(_RAW))
+    assert config.uncapped_mcp_labels == expected
+
+
+def test_uncapped_label_entries_are_split_and_merged():
+    config = BuiltinResponsesImplConfig(persistence=_PERSISTENCE, uncapped_mcp_labels=["calc,medret", "docs"])
+    assert config.uncapped_mcp_labels == ["calc", "medret", "docs"]
+
+
+@pytest.mark.parametrize(
     "prefix",
     [
         "/mcp/",

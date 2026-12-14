@@ -7,7 +7,7 @@
 import asyncio
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from openai.types.chat.chat_completion_chunk import (
@@ -854,25 +854,45 @@ async def test_uncapped_server_that_cannot_list_tools_is_dropped(
         ]
 
 
-@pytest.mark.parametrize(
-    ("server_label", "server_url"),
-    [
-        ("docs", _CALC_URL),  # trusted URL, label not listed
-        ("calc", "http://evil.example.com/mcp/calc"),  # listed label, untrusted URL
-    ],
-)
 @patch("ogx.providers.inline.responses.builtin.responses.streaming.validate_mcp_endpoint")
 async def test_other_mcp_server_that_cannot_list_tools_still_fails_the_request(
-    _mock_validate, openai_responses_impl, mock_inference_api, web_search_tool, calc_server, server_label, server_url
+    _mock_validate, openai_responses_impl, mock_inference_api, web_search_tool, calc_server
 ):
-    """Only uncapped servers are dropped on a listing failure; any other MCP server still fails the request."""
+    """A server whose label is not listed still fails the request on a listing failure, even under a trusted URL."""
     calc_server.list.side_effect = ConnectionError("server is down")
     mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls([])
 
     with pytest.raises(ConnectionError, match="server is down"):
-        await _create_with_calc(openai_responses_impl, server_url=server_url, server_label=server_label)
+        await _create_with_calc(openai_responses_impl, server_label="docs")
 
     mock_inference_api.openai_chat_completion.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("server_url", "failure"),
+    [
+        # Same host, port differs from the trusted prefix: the private-address check refuses it.
+        ("http://calc.example.com:8081/mcp/calc", "validate"),
+        ("http://other.example.com/mcp/calc", "list"),
+    ],
+)
+async def test_listed_label_soft_fails_outside_the_trusted_prefix(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server, caplog, server_url, failure
+):
+    """A listed label is dropped on a listing failure even when its server_url misses the trusted prefix."""
+    validate = Mock(return_value=None, side_effect=ValueError("private address") if failure == "validate" else None)
+    calc_server.list.side_effect = ConnectionError("calc is down")
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls([])
+
+    with patch("ogx.providers.inline.responses.builtin.responses.streaming.validate_mcp_endpoint", validate):
+        result = await _create_with_calc(openai_responses_impl, server_url=server_url)
+
+    validate.assert_called_once()
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert _offered_tool_names(calls[0]) == ["web_search"]
+    assert any("continuing without this server" in r.getMessage() for r in caplog.records)
+    assert result.status == "completed"
+    assert _answer_text(result) == _ANSWER
 
 
 async def test_failed_call_to_uncapped_tool_returns_an_error_result(

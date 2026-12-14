@@ -51,7 +51,8 @@ def _ogx_uvicorn_options(tmp_path: Path) -> dict:
 async def _identity_app(scope, receive, send):
     """Reports the PUID a model call made by this request would carry.
 
-    Mirrors OpenTelemetry's ASGI instrumentation: extract the incoming context only when
+    Mirrors OpenTelemetry's ASGI instrumentation (_start_internal_or_server_span in
+    opentelemetry/instrumentation/utils.py, 0.66b2): extract the incoming context only when
     no span is current, then read the body inside it.
     """
     if scope["type"] != "http":
@@ -77,9 +78,9 @@ def _caller(puid: str, trace_id: str) -> dict[str, str]:
 
 
 async def _puids_on_one_connection(options: dict) -> list[str]:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
     config = uvicorn.Config(
         _identity_app,
         host="127.0.0.1",
@@ -91,7 +92,7 @@ async def _puids_on_one_connection(options: dict) -> list[str]:
         **options,
     )
     server = uvicorn.Server(config)
-    serving = asyncio.create_task(server.serve())
+    serving = asyncio.create_task(server.serve(sockets=[sock]))
     try:
         while not server.started:
             await asyncio.sleep(0.01)
@@ -111,6 +112,7 @@ async def _puids_on_one_connection(options: dict) -> list[str]:
     finally:
         server.should_exit = True
         await serving
+        sock.close()
 
 
 async def test_large_body_leaks_context_without_reset():

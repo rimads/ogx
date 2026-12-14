@@ -194,6 +194,9 @@ def _uvicorn_run(config_file: Path | None, args: argparse.Namespace, parser: arg
         "lifespan": "on",
         "log_level": logger.getEffectiveLevel(),
         "workers": workers,
+        # Without it a request can start in an earlier request's context (python/cpython#140947),
+        # and with it that request's trace and baggage, so its model calls carry another caller's identity.
+        "reset_contextvars": True,
     }
 
     keyfile = config.server.tls_keyfile

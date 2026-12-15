@@ -15,9 +15,15 @@ from ogx.providers.inline.responses.builtin.responses.streaming import (
     convert_input_tool_to_chat_tool,
     convert_tooldef_to_chat_tool,
 )
-from ogx.providers.inline.responses.builtin.responses.types import ChatCompletionContext, ToolContext
+from ogx.providers.inline.responses.builtin.responses.tool_executor import ToolExecutor
+from ogx.providers.inline.responses.builtin.responses.types import (
+    AssistantMessageWithReasoning,
+    ChatCompletionContext,
+    ToolContext,
+)
 from ogx.providers.inline.responses.builtin.responses.utils import (
     build_summary_prompt,
+    convert_response_input_to_chat_messages,
     should_summarize_reasoning,
     summarize_reasoning,
 )
@@ -39,6 +45,7 @@ from ogx_api.inference.models import (
 from ogx_api.openai_responses import (
     OpenAIResponseInputToolFunction,
     OpenAIResponseInputToolMCP,
+    OpenAIResponseOutputMessageMCPCall,
     OpenAIResponseReasoning,
     OpenAIResponseText,
 )
@@ -450,6 +457,88 @@ class TestAllExecuted:
         assistant_msg = result_messages[2]
         assert isinstance(assistant_msg, OpenAIAssistantMessageParam)
         assert len(assistant_msg.tool_calls) == 2
+
+
+class TestInvalidToolCallArgumentsInHistory:
+    """A tool call with non-JSON arguments must not reach the next turn's history as-is,
+    because backends like vLLM reject the whole request for it.
+    """
+
+    _BAD_ARGS = '{"inputs": {"weight": 70, "height": 1.75'
+
+    async def test_invalid_arguments_become_empty_object_and_tool_error_stays(self):
+        mcp_server = _make_mcp_server(require_approval="never")
+        orch = _build_orchestrator({"get_weather": mcp_server, "get_time": mcp_server})
+
+        bad = _make_tool_call("call_1", "get_weather", self._BAD_ARGS)
+        good = _make_tool_call("call_2", "get_time", '{"zone": "UTC"}')
+        response = _make_response([bad, good])
+
+        _, non_function, _, result_messages, _ = orch._separate_tool_calls(response, ["user_msg"])
+
+        history_calls = result_messages[1].tool_calls
+        assert history_calls[0].function.arguments == "{}"
+        assert history_calls[1].function.arguments == '{"zone": "UTC"}'
+        # The model's own call is left intact for output items and for the executor.
+        assert bad.function.arguments == self._BAD_ARGS
+        assert non_function[0].function.arguments == self._BAD_ARGS
+
+        executor = ToolExecutor(tool_groups_api=AsyncMock(), tool_runtime_api=AsyncMock(), vector_io_api=AsyncMock())
+        results = [
+            r
+            async for r in executor.execute_tool_call(
+                non_function[0],
+                ctx=None,
+                sequence_number=0,
+                output_index=0,
+                item_id="item_1",
+                mcp_tool_to_server={"get_weather": mcp_server},
+            )
+        ]
+        final = next(r for r in results if r.final_input_message is not None)
+        assert final.final_input_message.tool_call_id == "call_1"
+        assert "Failed to parse tool call arguments as a JSON object" in final.final_input_message.content
+
+    def test_reasoning_message_gets_the_same_replacement(self):
+        orch = _build_orchestrator({"get_weather": _make_mcp_server(require_approval="never")})
+        response = _make_response([_make_tool_call("call_1", "get_weather", "[1, 2]")])
+
+        _, _, _, result_messages, _ = orch._separate_tool_calls(response, ["user_msg"], reasoning_content="thinking")
+
+        assert isinstance(result_messages[1], AssistantMessageWithReasoning)
+        assert result_messages[1].tool_calls[0].function.arguments == "{}"
+
+    def test_partially_approved_message_gets_the_same_replacement(self):
+        mcp_server = _make_mcp_server(require_approval="always")
+        orch = _build_orchestrator({"get_weather": mcp_server, "get_time": mcp_server})
+        approval = MagicMock()
+        approval.approve = True
+        orch.ctx.approval_response = MagicMock(
+            side_effect=lambda name, args: approval if name == "get_weather" else None
+        )
+
+        response = _make_response(
+            [
+                _make_tool_call("call_1", "get_weather", self._BAD_ARGS),
+                _make_tool_call("call_2", "get_time"),
+            ]
+        )
+
+        _, _, approvals, result_messages, _ = orch._separate_tool_calls(response, ["user_msg"])
+
+        assert len(approvals) == 1
+        assert [c.id for c in result_messages[1].tool_calls] == ["call_1"]
+        assert result_messages[1].tool_calls[0].function.arguments == "{}"
+
+    async def test_stored_mcp_call_with_invalid_arguments_is_replayed_as_empty_object(self):
+        item = OpenAIResponseOutputMessageMCPCall(
+            id="call_1", name="get_weather", arguments=self._BAD_ARGS, server_label="test-server", error="failed"
+        )
+
+        messages = await convert_response_input_to_chat_messages([item])
+
+        assert messages[0].tool_calls[0].function.arguments == "{}"
+        assert item.arguments == self._BAD_ARGS
 
 
 # ---------------------------------------------------------------------------

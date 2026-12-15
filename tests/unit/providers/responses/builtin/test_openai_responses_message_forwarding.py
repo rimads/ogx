@@ -11,7 +11,7 @@ import pytest
 from ogx.providers.utils.responses.responses_store import (
     _OpenAIResponseObjectWithInputAndMessages,
 )
-from ogx_api import InvalidParameterError
+from ogx_api import InvalidPromptError
 from ogx_api.inference import (
     OpenAIAssistantMessageParam,
     OpenAIChatCompletionContentPartImageParam,
@@ -475,7 +475,7 @@ async def test_context_length_error_without_truncation_auto_does_not_drop_turns(
         result = await openai_responses_impl.create_openai_response(request)
         last_event = [chunk async for chunk in result][-1]
     else:
-        with pytest.raises(InvalidParameterError, match="maximum context length"):
+        with pytest.raises(InvalidPromptError, match="maximum context length"):
             await openai_responses_impl.create_openai_response(request)
 
     mock_inference_api.openai_chat_completion.assert_called_once()

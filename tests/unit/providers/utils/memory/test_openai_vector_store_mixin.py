@@ -11,7 +11,10 @@ import pytest
 
 from ogx.core.access_control.datatypes import Action
 from ogx.core.datatypes import TenancyConfig, TenancyMode
-from ogx.core.storage.sqlstore.authorized_sqlstore import set_default_tenancy_config
+from ogx.core.storage.datatypes import SqliteKVStoreConfig, SqliteSqlStoreConfig
+from ogx.core.storage.kvstore.sqlite.sqlite import SqliteKVStoreImpl
+from ogx.core.storage.sqlstore.authorized_sqlstore import AuthorizedSqlStore, set_default_tenancy_config
+from ogx.core.storage.sqlstore.sqlalchemy_sqlstore import SqlAlchemySqlStoreImpl
 from ogx.providers.utils.memory.openai_vector_store_mixin import (
     OPENAI_VECTOR_STORES_FILE_BATCHES_PREFIX,
     OPENAI_VECTOR_STORES_FILES_CONTENTS_PREFIX,
@@ -914,3 +917,82 @@ class TestBeforeCursorPagination:
         )
         assert [file.id for file in previous_page.data] == ["file_4", "file_3"]
         assert previous_page.has_more is True
+
+
+class TestDeleteVectorStoreRemovesFileRows:
+    """Deleting a vector store must remove its file rows and chunk text, not just the store row."""
+
+    @staticmethod
+    async def _metadata_mixin(tmp_path):
+        sql_store = SqlAlchemySqlStoreImpl(SqliteSqlStoreConfig(db_path=str(tmp_path / "meta.db")))
+        metadata_store = AuthorizedSqlStore(sql_store, policy=[])
+        mixin = MockVectorStoreMixin(inference_api=AsyncMock(), files_api=AsyncMock(), metadata_store=metadata_store)
+        await mixin._create_metadata_tables()
+        return mixin, sql_store
+
+    @staticmethod
+    async def _kv_mixin(tmp_path):
+        kvstore = SqliteKVStoreImpl(SqliteKVStoreConfig(db_path=str(tmp_path / "kv.db")))
+        await kvstore.initialize()
+        return MockVectorStoreMixin(inference_api=AsyncMock(), files_api=AsyncMock(), kvstore=kvstore)
+
+    @staticmethod
+    async def _seed_store(mixin, store_id: str, file_ids: list[str]) -> None:
+        store_info = _make_full_store_info(store_id, store_id)
+        store_info["file_ids"] = list(file_ids)
+        await mixin._save_openai_vector_store(store_id, store_info)
+        for file_id in file_ids:
+            file_info = {"id": file_id, "status": "completed", "vector_store_id": store_id, "filename": "a.txt"}
+            contents = [{"content": f"{file_id} chunk {i}", "metadata": {"file_id": file_id}} for i in range(2)]
+            await mixin._save_openai_vector_store_file(store_id, file_id, file_info, contents)
+
+    async def test_delete_store_removes_file_and_contents_rows(self, tmp_path):
+        mixin, sql_store = await self._metadata_mixin(tmp_path)
+        await self._seed_store(mixin, "vs_gone", ["file_a", "file_b"])
+        await self._seed_store(mixin, "vs_kept", ["file_c"])
+
+        await mixin.openai_delete_vector_store("vs_gone")
+
+        for table in (TABLE_VECTOR_STORE_FILES, TABLE_VECTOR_STORE_FILE_CONTENTS):
+            gone = await sql_store.fetch_all(table=table, where={"store_id": "vs_gone"})
+            kept = await sql_store.fetch_all(table=table, where={"store_id": "vs_kept"})
+            assert gone.data == []
+            assert kept.data != []
+        with pytest.raises(VectorStoreNotFoundError):
+            await mixin._get_authorized_openai_vector_store("vs_gone")
+        mixin.files_api.openai_delete_file.assert_not_called()
+
+    async def test_delete_store_raises_and_keeps_store_when_row_delete_fails(self, tmp_path):
+        mixin, sql_store = await self._metadata_mixin(tmp_path)
+        await self._seed_store(mixin, "vs_gone", ["file_a", "file_b"])
+        mixin.metadata_store.delete_many = AsyncMock(side_effect=RuntimeError("db down"))
+
+        with pytest.raises(RuntimeError, match="db down"):
+            await mixin.openai_delete_vector_store("vs_gone")
+
+        assert await mixin._get_authorized_openai_vector_store("vs_gone")
+        contents = await sql_store.fetch_all(table=TABLE_VECTOR_STORE_FILE_CONTENTS, where={"store_id": "vs_gone"})
+        assert len(contents.data) == 4
+
+    async def test_delete_store_removes_file_rows_on_kvstore(self, tmp_path):
+        mixin = await self._kv_mixin(tmp_path)
+        await self._seed_store(mixin, "vs_gone", ["file_a", "file_b"])
+        await self._seed_store(mixin, "vs_kept", ["file_c"])
+
+        await mixin.openai_delete_vector_store("vs_gone")
+
+        for file_id in ("file_a", "file_b"):
+            assert await mixin._load_openai_vector_store_file("vs_gone", file_id) == {}
+            assert await mixin._load_openai_vector_store_file_contents("vs_gone", file_id) == []
+        assert await mixin._load_openai_vector_store_file_contents("vs_kept", "file_c") != []
+        assert "vs_gone" not in await mixin._load_openai_vector_stores()
+
+    async def test_delete_store_raises_and_keeps_store_when_kv_delete_fails(self, tmp_path):
+        mixin = await self._kv_mixin(tmp_path)
+        await self._seed_store(mixin, "vs_gone", ["file_a", "file_b"])
+        mixin._delete_openai_vector_store_file_from_storage = AsyncMock(side_effect=RuntimeError("kv down"))
+
+        with pytest.raises(RuntimeError, match="kv down"):
+            await mixin.openai_delete_vector_store("vs_gone")
+
+        assert "vs_gone" in await mixin._load_openai_vector_stores()

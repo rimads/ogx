@@ -91,7 +91,7 @@ from ogx_api.files.models import (
     RetrieveFileRequest,
 )
 from ogx_api.internal.kvstore import KVStore
-from ogx_api.internal.sqlstore import ColumnDefinition, ColumnType
+from ogx_api.internal.sqlstore import ColumnDefinition, ColumnType, DeleteOperation
 
 EMBEDDING_DIMENSION = 768
 
@@ -606,6 +606,20 @@ class OpenAIVectorStoreMixin(ABC):
             for idx in range(len(raw_items)):
                 await self.kvstore.delete(f"{contents_prefix}{idx}")
 
+    async def _delete_all_openai_vector_store_files_from_storage(self, store_id: str, file_ids: list[str]) -> None:
+        """Delete every file row and file-contents row belonging to a vector store."""
+        if self.metadata_store:
+            # Match on store_id, not file_ids, so rows from an attach that never reached file_ids go too.
+            await self.metadata_store.delete_many(
+                [
+                    DeleteOperation(table=TABLE_VECTOR_STORE_FILE_CONTENTS, where={"store_id": store_id}),
+                    DeleteOperation(table=TABLE_VECTOR_STORE_FILES, where={"store_id": store_id}),
+                ]
+            )
+        else:
+            for file_id in file_ids:
+                await self._delete_openai_vector_store_file_from_storage(store_id, file_id)
+
     async def _save_openai_vector_store_file_batch(self, batch_id: str, batch_info: dict[str, Any]) -> None:
         """Save file batch metadata to persistent storage."""
         if self.metadata_store:
@@ -1082,7 +1096,12 @@ class OpenAIVectorStoreMixin(ABC):
         vector_store_id: str,
     ) -> VectorStoreDeleteResponse:
         """Delete a vector store."""
-        await self._get_authorized_openai_vector_store(vector_store_id, Action.DELETE)
+        store_info = await self._get_authorized_openai_vector_store(vector_store_id, Action.DELETE)
+
+        # Chunk text goes before the store row, and failures propagate, so a retry can always finish the job.
+        await self._delete_all_openai_vector_store_files_from_storage(
+            vector_store_id, list(store_info.get("file_ids", []))
+        )
 
         # Delete from persistent storage (provider-specific)
         await self._delete_openai_vector_store_from_storage(vector_store_id)

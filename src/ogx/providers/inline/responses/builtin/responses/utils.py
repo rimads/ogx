@@ -5,6 +5,7 @@
 # the root directory of this source tree.
 
 import base64
+import json
 import mimetypes
 import re
 import uuid
@@ -285,6 +286,21 @@ async def convert_response_content_to_chat_content(
     return converted_parts
 
 
+def history_tool_call_arguments(arguments: str | None) -> str:
+    """Return tool-call arguments safe to replay in chat history.
+
+    Backends such as vLLM reject a whole request whose history holds non-JSON
+    arguments, so anything that is not a JSON object becomes "{}".
+    """
+    if arguments:
+        try:
+            if isinstance(json.loads(arguments), dict):
+                return arguments
+        except json.JSONDecodeError:
+            pass
+    return "{}"
+
+
 async def convert_response_input_to_chat_messages(
     input: str | list[OpenAIResponseInput],
     previous_messages: list[OpenAIMessageParam] | None = None,
@@ -329,7 +345,7 @@ async def convert_response_input_to_chat_messages(
                     id=input_item.call_id,
                     function=OpenAIChatCompletionToolCallFunction(
                         name=history_name,
-                        arguments=input_item.arguments,
+                        arguments=history_tool_call_arguments(input_item.arguments),
                     ),
                 )
                 reasoning = _get_preceding_reasoning(input, i)
@@ -347,7 +363,7 @@ async def convert_response_input_to_chat_messages(
                     id=input_item.id,
                     function=OpenAIChatCompletionToolCallFunction(
                         name=input_item.name,
-                        arguments=input_item.arguments,
+                        arguments=history_tool_call_arguments(input_item.arguments),
                     ),
                 )
                 reasoning = _get_preceding_reasoning(input, i)

@@ -127,6 +127,7 @@ from .utils import (
     convert_chat_choice_to_response_message,
     convert_mcp_tool_choice,
     extract_citations_from_text,
+    history_tool_call_arguments,
     is_function_tool_call,
     merge_namespace_tool_description,
     qualified_namespace_tool_name,
@@ -1181,6 +1182,31 @@ class StreamingResponseOrchestrator:
         """Whether max_tool_calls applies to a tool; function tools win a name clash, as in _separate_tool_calls."""
         return name not in function_names and self._is_server_side_tool(name)
 
+    def _history_tool_calls(
+        self, tool_calls: list[OpenAIChatCompletionToolCall] | None
+    ) -> list[OpenAIChatCompletionToolCall] | None:
+        """Copy tool calls for the next turn's history with unparseable arguments replaced by "{}".
+
+        The originals stay untouched because output items and events report what the model produced.
+        """
+        if not tool_calls:
+            return tool_calls
+        history_calls: list[OpenAIChatCompletionToolCall] = []
+        for tool_call in tool_calls:
+            if tool_call.function:
+                arguments = history_tool_call_arguments(tool_call.function.arguments)
+                if arguments != tool_call.function.arguments:
+                    logger.warning(
+                        "Replacing invalid tool call arguments in history",
+                        id=tool_call.id,
+                        name=tool_call.function.name,
+                    )
+                    tool_call = tool_call.model_copy(
+                        update={"function": tool_call.function.model_copy(update={"arguments": arguments})}
+                    )
+            history_calls.append(tool_call)
+        return history_calls
+
     def _separate_tool_calls(
         self, current_response, messages, reasoning_content: str | None = None
     ) -> tuple[list, list, list, list, bool]:
@@ -1201,14 +1227,15 @@ class StreamingResponseOrchestrator:
             # Convert response message to input message format for multi-turn.
             # Assign base type first, then narrow to AssistantMessageWithReasoning
             # if reasoning was present in the CC response.
+            history_tool_calls = self._history_tool_calls(choice.message.tool_calls)
             message: OpenAIAssistantMessageParam | AssistantMessageWithReasoning = OpenAIAssistantMessageParam(
                 content=choice.message.content,
-                tool_calls=choice.message.tool_calls,
+                tool_calls=history_tool_calls,
             )
             if reasoning_content:
                 message = AssistantMessageWithReasoning(
                     content=choice.message.content,
-                    tool_calls=choice.message.tool_calls,
+                    tool_calls=history_tool_calls,
                     reasoning_content=reasoning_content,
                 )
             next_turn_messages.append(message)
@@ -1283,7 +1310,7 @@ class StreamingResponseOrchestrator:
                     if executed_tool_calls:
                         next_turn_messages[-1] = OpenAIAssistantMessageParam(
                             content=choice.message.content,
-                            tool_calls=executed_tool_calls,
+                            tool_calls=self._history_tool_calls(executed_tool_calls),
                         )
                     else:
                         next_turn_messages.pop()

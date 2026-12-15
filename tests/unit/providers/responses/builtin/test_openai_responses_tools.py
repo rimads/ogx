@@ -1070,6 +1070,55 @@ async def test_mcp_tool_public_url_is_pinned_before_list(
 
 @patch("ogx.providers.inline.responses.builtin.responses.streaming.validate_mcp_endpoint")
 @patch("ogx.providers.inline.responses.builtin.responses.streaming.list_mcp_tools")
+async def test_mcp_tool_private_url_under_trusted_prefix_is_trusted(
+    mock_list_mcp_tools, mock_validate, openai_responses_impl, mock_responses_store, mock_inference_api
+):
+    """A caller-supplied server_url under a configured trusted prefix skips the private-address check."""
+    openai_responses_impl.tool_executor.trusted_mcp_url_prefixes = ["http://127.0.0.1:5199/mcp/"]
+    mock_list_mcp_tools.return_value = ListToolDefsResponse(
+        data=[ToolDef(name="test_tool", description="a test tool", input_schema={}, output_schema={})]
+    )
+    mock_inference_api.openai_chat_completion.return_value = fake_stream()
+
+    result = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input="What is 2+2?",
+            model="meta-llama/Llama-3.1-8B-Instruct",
+            store=False,
+            tools=[OpenAIResponseInputToolMCP(server_label="calc", server_url="http://127.0.0.1:5199/mcp/calc")],
+        )
+    )
+
+    mock_validate.assert_not_called()
+    list_kwargs = mock_list_mcp_tools.call_args.kwargs
+    assert list_kwargs["endpoint"] == "http://127.0.0.1:5199/mcp/calc"
+    assert list_kwargs["endpoint_pins"] is None
+    assert any(obj.type == "mcp_list_tools" for obj in result.output)
+
+
+@patch("ogx.providers.inline.responses.builtin.responses.streaming.list_mcp_tools")
+async def test_mcp_tool_private_url_outside_trusted_prefix_is_rejected(
+    mock_list_mcp_tools, openai_responses_impl, mock_responses_store, mock_inference_api
+):
+    """A private server_url that is not under a trusted prefix is still refused."""
+    openai_responses_impl.tool_executor.trusted_mcp_url_prefixes = ["http://127.0.0.1:5199/mcp/"]
+    mock_inference_api.openai_chat_completion.return_value = fake_stream()
+
+    with pytest.raises(ValueError, match="private IP addresses are not allowed"):
+        await openai_responses_impl.create_openai_response(
+            CreateResponseRequest(
+                input="What is 2+2?",
+                model="meta-llama/Llama-3.1-8B-Instruct",
+                store=False,
+                tools=[OpenAIResponseInputToolMCP(server_label="calc", server_url="http://127.0.0.1:5199/mcp-evil")],
+            )
+        )
+
+    mock_list_mcp_tools.assert_not_called()
+
+
+@patch("ogx.providers.inline.responses.builtin.responses.streaming.validate_mcp_endpoint")
+@patch("ogx.providers.inline.responses.builtin.responses.streaming.list_mcp_tools")
 async def test_mcp_tool_connector_resolved_private_url_is_trusted(
     mock_list_mcp_tools,
     mock_validate,

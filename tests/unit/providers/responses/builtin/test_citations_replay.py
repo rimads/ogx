@@ -283,6 +283,48 @@ async def test_stored_replayed_outputs_are_not_wrapped_twice(
     assert [url for url, _ in _cited(turn2)] == [SITES[0]]
 
 
+EARLIER_ANSWER = (
+    f"Recommended ([site1.example]({SITES[0]})) ([site2.example]({SITES[1]})); see [this](https://made.up/x)."
+)
+
+
+def _assistant_texts(messages) -> list[str]:
+    return ["\n".join(_texts_of(m.content)) for m in messages if getattr(m, "role", None) == "assistant" and m.content]
+
+
+async def test_each_inference_call_shows_earlier_links_as_numbers(
+    openai_responses_impl, mock_inference_api, mock_responses_store
+):
+    history = _chat_history(({"query": "q"}, SITES[:2]))
+    history[-2] = OpenAIResponseMessage(role="assistant", content=EARLIER_ANSWER)
+    result = await _run_web(
+        openai_responses_impl,
+        mock_inference_api,
+        [{"query": "a"}],
+        "Again [1][2].",
+        [[(SITES[2], "Three")]],
+        history=history,
+    )
+
+    for call in mock_inference_api.openai_chat_completion.call_args_list:
+        assert _assistant_texts(call.args[0].messages)[0] == "Recommended [1][2]; see this."
+    assert [url for url, _ in _cited(result)] == SITES[:2]
+    stored = [c.kwargs["messages"] for c in mock_responses_store.upsert_response_object.call_args_list]
+    assert stored[-1] and all(_assistant_texts(messages)[0] == EARLIER_ANSWER for messages in stored if messages)
+
+
+async def test_off_shows_earlier_links_unchanged(openai_responses_impl, mock_inference_api):
+    history = _chat_history(({"query": "q"}, SITES[:2]))
+    history[-2] = OpenAIResponseMessage(role="assistant", content=EARLIER_ANSWER)
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("Hi.")]
+
+    await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(input=history, model=MODEL, metadata={"avey_citations": "off"})
+    )
+
+    assert _assistant_texts(_sent(mock_inference_api)) == [EARLIER_ANSWER]
+
+
 async def test_replayed_calls_do_not_count_toward_max_tool_calls(openai_responses_impl, mock_inference_api):
     impl = openai_responses_impl
     _offer_web_search(impl)

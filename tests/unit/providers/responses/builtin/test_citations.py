@@ -27,7 +27,14 @@ from ogx.providers.inline.responses.builtin.responses.citations import (
 from ogx.providers.inline.responses.builtin.responses.memory import resolve_memory_owner_id
 from ogx.providers.utils.responses.responses_store import _OpenAIResponseObjectWithInputAndMessages
 from ogx_api import ConversationItemList
-from ogx_api.inference import OpenAIUserMessageParam
+from ogx_api.inference import (
+    OpenAIAssistantMessageParam,
+    OpenAIChatCompletionContentPartTextParam,
+    OpenAIDeveloperMessageParam,
+    OpenAISystemMessageParam,
+    OpenAIToolMessageParam,
+    OpenAIUserMessageParam,
+)
 from ogx_api.openai_responses import (
     OpenAIResponseAnnotationCitation,
     OpenAIResponseInputToolFileSearch,
@@ -472,6 +479,81 @@ def test_many_model_written_links_are_read_in_linear_time():
         for i in range(0, len(answer), 4):
             rewriter.feed(answer[i : i + 4])
         rewriter.finish()
+        assert time.perf_counter() - start < 1.0
+
+
+STAGING_ANSWER = (
+    f"RSV vaccination is recommended for everyone in this age group ([cdc.gov]({CDC})) ([cdc.gov]({MMWR}))."
+)
+STAGING_SOURCES = (
+    f"Sources: CDC RSV Vaccine Guidance for Adults ([cdc.gov]({CDC})); ACIP/MMWR recommendations ([cdc.gov]({MMWR}))"
+)
+
+
+def _history_registry() -> CitationRegistry:
+    registry = CitationRegistry()
+    registry.add(CDC, "RSV Vaccine Guidance for Adults")
+    registry.add(MMWR, "MMWR")
+    registry.add(AMP, "Guide")
+    return registry
+
+
+# An earlier answer, as a client sends it back, and as the model is shown it.
+@pytest.mark.parametrize(
+    "earlier,shown",
+    [
+        (STAGING_ANSWER, "RSV vaccination is recommended for everyone in this age group [1][2]."),
+        (STAGING_SOURCES, "Sources: CDC RSV Vaccine Guidance for Adults [1]; ACIP/MMWR recommendations [2]"),
+        (f"| RSV | [CDC guidance]({CDC}) • [ACIP/MMWR]({MMWR}) |", "| RSV | CDC guidance [1] • ACIP/MMWR [2] |"),
+        (f"Read [www.cdc.gov]({CDC}), <{MMWR}> and {CDC}.", "Read [1], [2] and [1]."),
+        (f"In the group([cdc.gov]({CDC})).", "In the group [1]."),
+        (f"Guide ([example.com]({AMP.replace('&', chr(92) + '&')})).", "Guide [3]."),
+        ("See [the guide](https://made.up/rsv) or ([cdc.gov](https://made.up/x)).", "See the guide or (cdc.gov)."),
+        ("Also https://made.up/page. And ![chart](https://made.up/x.png)", "Also . And chart"),
+        (f"Code `[a]({CDC})` and\n```\n{CDC} https://made.up/\n```\n", None),
+    ],
+)
+def test_earlier_answers_show_their_links_as_numbers(earlier, shown):
+    messages = [
+        OpenAISystemMessageParam(content=earlier),
+        OpenAIDeveloperMessageParam(content=earlier),
+        OpenAIUserMessageParam(content=earlier),
+        OpenAIAssistantMessageParam(content=earlier),
+        OpenAIToolMessageParam(tool_call_id="c0", content=earlier),
+        OpenAIAssistantMessageParam(content=[OpenAIChatCompletionContentPartTextParam(text=earlier)]),
+    ]
+    before = [m.model_copy(deep=True) for m in messages]
+
+    sent = _history_registry().with_numbered_links(messages)
+
+    shown = earlier if shown is None else shown
+    assert [m.content for m in sent[:5]] == [earlier, earlier, earlier, shown, earlier]
+    assert sent[5].content == [OpenAIChatCompletionContentPartTextParam(text=shown)]
+    assert messages == before
+
+
+def test_numbers_shown_for_earlier_links_cite_again():
+    registry = _history_registry()
+    shown = registry.with_numbered_links([OpenAIAssistantMessageParam(content=STAGING_ANSWER)])[0].content
+    rewriter = CitationRewriter({}, registry)
+    rewriter.feed(shown)
+    rewriter.finish()
+    assert [a.url for a in rewriter.annotations] == [CDC, MMWR]
+    assert rewriter.text == STAGING_ANSWER
+
+
+def test_earlier_links_to_unlisted_sources_are_removed():
+    registry = CitationRegistry()
+    registry.add(CDC, "RSV", listed=False)
+    sent = registry.with_numbered_links([OpenAIAssistantMessageParam(content=STAGING_ANSWER)])
+    assert sent[0].content == "RSV vaccination is recommended for everyone in this age group (cdc.gov) (cdc.gov)."
+
+
+def test_many_earlier_links_are_read_in_linear_time():
+    registry = _history_registry()
+    for text in ["[a](x" + "[b](y)" * 20_000, "http://" * 20_000, "[a](" * 20_000, f"([cdc.gov]({CDC})) " * 5_000]:
+        start = time.perf_counter()
+        registry.with_numbered_links([OpenAIAssistantMessageParam(content=text)])
         assert time.perf_counter() - start < 1.0
 
 

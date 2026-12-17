@@ -85,7 +85,7 @@ def _link(url: str, label: str) -> str:
         (["Gases trap heat <|fi", "le-ab", "c|>", "."], {"file-abc": "a.pdf"}, "Gases trap heat.", ["file-abc"]),
         (["It`s true <|file-abc|>."], {"file-abc": "a.pdf"}, "It`s true.", ["file-abc"]),
         (["Out [7] and [9][1]."], None, "Out [7] and [9][1].", []),
-        (["See [1](https://x.org) or [1] = 2."], None, "See [1](https://x.org) or [1] = 2.", []),
+        (["See [1](https://x.org) or [1] = 2."], None, "See 1 or [1] = 2.", []),
         (["Guide [3]."], None, f"Guide {_link(AMP, 'example.com')}.", [AMP]),
     ],
 )
@@ -319,6 +319,7 @@ def test_any_chunking_gives_the_same_answer(seed):
     pieces = ["[1]", "[2]", "[1, 2]", "[9]", "[1][2]", "<|file-abc|>", "(<|file-abc|>)", "[file-abc]", "(file-x)"]
     pieces += ["`", "```", "\n", " ", "  ", "x", "Fact", ".", "(", ")", "=", "[", "]", "<|fi", "le-", "1", "&"]
     pieces += [",", ";", "[1, 2]", "[3, 1]", "\t"]
+    pieces += ["[a](", PY, AMP, "https://x.org/a", ")", "!", "<", ">", "](", "(b)"]
     files = {"file-abc": "a.pdf"}
     for _ in range(200):
         text = "".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 30)))
@@ -333,6 +334,145 @@ def test_any_chunking_gives_the_same_answer(seed):
                 assert (a.end_index if isinstance(a, OpenAIResponseAnnotationCitation) else a.index) <= len(sent)
         sent += rewriter.finish()[0]
         assert (sent, rewriter.annotations) == _rewrite([text], files)
+
+
+CDC = "https://www.cdc.gov/rsv/hcp/vaccine-clinical-guidance/adults.html"
+MMWR = "https://www.cdc.gov/mmwr/volumes/73/wr/mm7332e1.htm"
+
+
+def _model_links(chunks: list[str], shown: bool = True):
+    """_rewrite with CDC and MMWR in the registry, listed to the model only when shown."""
+    registry = CitationRegistry()
+    registry.add(CDC, "RSV Vaccine Guidance for Adults", listed=shown)
+    registry.add(MMWR, "MMWR", listed=shown)
+    rewriter = CitationRewriter({}, registry)
+    sent = "".join(rewriter.feed(chunk)[0] for chunk in chunks) + rewriter.finish()[0]
+    assert sent == rewriter.text
+    for a in rewriter.annotations:
+        assert sent[a.start_index : a.end_index] == _link(a.url, link_label(a.url))
+    return sent, [a.url for a in rewriter.annotations]
+
+
+# Follow-up answers seen in staging: the model copies the link style of its earlier answer, with no [N].
+@pytest.mark.parametrize(
+    "answer,shown,cited,unknown",
+    [
+        (
+            f"| RSV | [CDC RSV Vaccine Guidance for Adults]({CDC}) • [ACIP/MMWR]({MMWR}) |",
+            f"| RSV | CDC RSV Vaccine Guidance for Adults {_link(CDC, 'cdc.gov')} • ACIP/MMWR "
+            f"{_link(MMWR, 'cdc.gov')} |",
+            [CDC, MMWR],
+            "| RSV | CDC RSV Vaccine Guidance for Adults • ACIP/MMWR |",
+        ),
+        (f"| RSV | ([cdc.gov]({CDC})) |", f"| RSV | {_link(CDC, 'cdc.gov')} |", [CDC], "| RSV | (cdc.gov) |"),
+        (
+            f"CDC RSV vaccine guidance for adults — [{CDC}]({CDC})",
+            f"CDC RSV vaccine guidance for adults — {_link(CDC, 'cdc.gov')}",
+            [CDC],
+            "CDC RSV vaccine guidance for adults — ",
+        ),
+        (
+            f"- ([cdc.gov]({CDC})) CDC — RSV vaccine clinical guidance for adults: {CDC}",
+            f"- {_link(CDC, 'cdc.gov')} CDC — RSV vaccine clinical guidance for adults: {_link(CDC, 'cdc.gov')}",
+            [CDC, CDC],
+            "- (cdc.gov) CDC — RSV vaccine clinical guidance for adults: ",
+        ),
+    ],
+)
+def test_a_model_written_link_is_kept_only_for_a_shown_source(answer, shown, cited, unknown):
+    assert _model_links([answer]) == (shown, cited)
+    assert _model_links([answer], shown=False) == (unknown, [])
+
+
+@pytest.mark.parametrize(
+    "answer,text,cited",
+    [
+        (f"![chart]({CDC})", f"chart {_link(CDC, 'cdc.gov')}", [CDC]),
+        ("![chart](https://made.up/x.png) and ![https://made.up/](https://made.up/)", "chart and ", []),
+        (f"See <{CDC}>.", f"See {_link(CDC, 'cdc.gov')}.", [CDC]),
+        ("See <https://made.up/page>.", "See .", []),
+        ("See https://made.up/page. And HTTP://made.up/x, too", "See . And , too", []),
+        (f"Read {CDC}.", f"Read {_link(CDC, 'cdc.gov')}.", [CDC]),
+        (
+            "Read [the guide](https://made.up/rsv) or ([cdc.gov](https://made.up/x)).",
+            "Read the guide or (cdc.gov).",
+            [],
+        ),
+        (
+            f"Read [www.cdc.gov]({CDC}) and [CDC]({CDC}).",
+            f"Read {_link(CDC, 'cdc.gov')} and CDC {_link(CDC, 'cdc.gov')}.",
+            [CDC, CDC],
+        ),
+        ("Read [see https://made.up/x here](https://made.up/y).", "Read see  here.", []),
+        ("Bad [a](javascript:alert(1)) [b]() [c](/x) [d](//made.up/w_(x)_y)", "Bad a b c d", []),
+        ("`[a](https://made.up/)` and\n```\nhttps://made.up/ <https://made.up/>\n```\n", None, []),
+        ("Notes [draft](", "Notes [draft](", []),
+        ("Notes [draft](https://made.up/rsv", "Notes [draft](", []),
+    ],
+)
+def test_model_written_links(answer, text, cited):
+    assert _model_links([answer]) == (answer if text is None else text, cited)
+
+
+def test_a_copied_citation_link_matches_its_escaped_target():
+    escaped = AMP.replace("&", "\\&")
+    assert _rewrite([f"Guide ([example.com]({escaped}))."]) == (
+        f"Guide {_link(AMP, 'example.com')}.",
+        _rewrite(["Guide [3]."])[1],
+    )
+
+
+def test_model_written_links_stay_when_web_citations_are_off():
+    answer = f"[CDC]({CDC}) ([cdc.gov](https://made.up/)) ![x](https://made.up/x.png) <https://made.up/> https://made.up/ [1]"
+    rewriter = CitationRewriter({}, None)
+    sent = "".join(rewriter.feed(c)[0] for c in answer) + rewriter.finish()[0]
+    assert (sent, rewriter.annotations) == (answer, [])
+
+
+def test_model_written_links_split_across_deltas():
+    answer = (
+        f"| RSV | [CDC RSV Vaccine Guidance for Adults]({CDC}) • [ACIP/MMWR]({MMWR}) |\n"
+        f"- ([cdc.gov]({CDC})) CDC: {CDC}\n![x](https://made.up/x.png) <{MMWR}> [y](https://made.up/(a)b) done"
+    )
+    whole = _model_links([answer])
+    rnd = random.Random(0)
+    for _ in range(20):
+        chunks, i = [], 0
+        while i < len(answer):
+            step = rnd.randint(1, 3)
+            chunks.append(answer[i : i + step])
+            i += step
+        assert _model_links(chunks) == whole
+    assert whole[1] == [CDC, MMWR, CDC, CDC, MMWR]
+
+
+def test_model_written_links_count_against_the_link_limit():
+    text, cited = _model_links([f"[x]({CDC}) " * 70])
+    assert len(cited) == 64
+    assert text.endswith(f"{_link(CDC, 'cdc.gov')} " + "x " * 6)
+
+
+def test_a_long_link_is_held_back_only_so_far():
+    for text in ["[" + "a" * 400, "[a](https://x.org/" + "b" * 3000, "https://x.org/" + "c" * 3000]:
+        rewriter = CitationRewriter({}, _registry())
+        held = 0
+        for char in text:
+            rewriter.feed(char)
+            held = max(held, len(rewriter._buf) - rewriter._start)
+        assert held <= 2400
+        rewriter.finish()
+        assert "x.org" not in rewriter.text
+
+
+def test_many_model_written_links_are_read_in_linear_time():
+    answers = ["[a](x" + "[b](y)" * 20_000, "http://" * 20_000, "[a](" * 20_000, "<https://" * 20_000]
+    for answer in answers:
+        rewriter = CitationRewriter({}, _registry())
+        start = time.perf_counter()
+        for i in range(0, len(answer), 4):
+            rewriter.feed(answer[i : i + 4])
+        rewriter.finish()
+        assert time.perf_counter() - start < 1.0
 
 
 async def _answer(text: str):

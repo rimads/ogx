@@ -794,9 +794,10 @@ class StreamingResponseOrchestrator:
                     ]
                 # Past max_tool_calls a server-side call is only skipped, so stop offering
                 # those tools; otherwise the model can keep asking and never answer.
-                # One citation instruction per call, after the last list of numbers; never kept in history.
+                # One citation instruction per call, after the last list of numbers, and earlier answers' links as
+                # numbers; never kept in history.
                 cited_messages = (
-                    self.ctx.citations.with_instruction(messages)
+                    self.ctx.citations.with_instruction(self.ctx.citations.with_numbered_links(messages))
                     if self.ctx.citations and getattr(self.ctx.response_format, "type", None) == "text"
                     else messages
                 )

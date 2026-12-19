@@ -119,6 +119,8 @@ def test_rewriter(chunks, files, text, cited):
         "Set x = [1].",
         "x = [1, 2].",
         "Pick option [2]:",
+        "Pick option [2]: blue.",
+        "Pick option [2]:  \nblue.",
         "Answer: [1]",
         "Answer:\t[1, 2].",
         "Both are true ([1],  [2, 3]).",
@@ -152,6 +154,9 @@ def test_bracketed_numbers_that_are_not_citations(text):
         ("Fact [1],[2].", [PY, DOCS]),
         ("Fact ([1]) and ([1, 2]).", [PY, PY, DOCS]),
         ("<li>Fact [1]</li>", [PY]),
+        # A colon that ends the line introduces a list the source supports.
+        ("Conditions include [1]:\n- heart disease", [PY]),
+        ("Conditions include [1, 2]:\r\n- heart disease", [PY, DOCS]),
         # Known ambiguity: an interval that ends a sentence reads as a citation.
         ("x is in the interval [1, 2].", [PY, DOCS]),
         # Known ambiguity: a value that ends a sentence after a word reads as a citation.

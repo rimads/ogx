@@ -549,7 +549,8 @@ class CitationRewriter:
             return False
         if "," in match["numbers"] and not (self._tail[1:] == " " and self._tail[:1].isalnum()):
             return False
-        if not after or after[0] in "\r\n" or _ends_clause(after[0]):
+        # A colon ending the line introduces a list, as in "include [4]:"; elsewhere it makes a label.
+        if not after or after[0] in "\r\n" or _ends_clause(after[0]) or after in (":\n", ":\r"):
             return True
         if after[0] not in " \t" or after[1:] == "=":
             return False

@@ -4,9 +4,6 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
-
 import pytest
 
 from ogx.providers.utils.responses.responses_store import _OpenAIResponseObjectWithInputAndMessages
@@ -19,7 +16,6 @@ from ogx_api.openai_responses import (
     OpenAIResponseOutputMessageMCPCall,
 )
 from ogx_api.responses.models import CreateResponseRequest
-from ogx_api.tools import ListToolDefsResponse, ToolDef, ToolInvocationResult
 from tests.unit.providers.responses.builtin.test_openai_responses_agent_capped import (
     _ANSWER,
     _answer_text,
@@ -27,22 +23,8 @@ from tests.unit.providers.responses.builtin.test_openai_responses_agent_capped i
 )
 
 _CALC_URL = "http://calc.example.com/mcp/calc"
-_ASKED = '{"expression":"2+2"}'
+_ASKED = '{"expression":"6*7"}'
 _OTHER = '{"expression":"3+3"}'
-
-
-@pytest.fixture
-def calc_server(openai_responses_impl):
-    """A calc MCP server whose one tool needs approval."""
-    openai_responses_impl.tool_executor.trusted_mcp_url_prefixes = ["http://calc.example.com/mcp/"]
-    list_patch = patch("ogx.providers.inline.responses.builtin.responses.streaming.list_mcp_tools")
-    invoke_patch = patch("ogx.providers.utils.tools.mcp.invoke_mcp_tool", new_callable=AsyncMock)
-    with list_patch as mock_list, invoke_patch as mock_invoke:
-        mock_list.return_value = ListToolDefsResponse(
-            data=[ToolDef(name="run_calculator", description="Run a calculator", input_schema={})]
-        )
-        mock_invoke.return_value = ToolInvocationResult(content="4")
-        yield SimpleNamespace(list=mock_list, invoke=mock_invoke)
 
 
 def _calc_tool(server_label="calc", **kwargs):
@@ -66,13 +48,13 @@ async def _ask_for_approval(impl, mock_inference_api, mock_responses_store, late
     The store then serves turn 1, and the model plays later_turns on the following inference calls.
     """
     mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls([[("run_calculator", _ASKED)]])
-    first, _ = await _create(impl, input="What is 2+2?")
+    first, _ = await _create(impl, input="What is 6*7?")
     request = next(item for item in first.output if item.type == "mcp_approval_request")
     assert (request.name, request.arguments, request.server_label) == ("run_calculator", _ASKED, "calc")
     stored = mock_responses_store.upsert_response_object.call_args.kwargs
     mock_responses_store.get_response_object.return_value = _OpenAIResponseObjectWithInputAndMessages(
         **first.model_dump(exclude={"input", "messages"}),
-        input=[OpenAIResponseMessage(role="user", content="What is 2+2?")],
+        input=[OpenAIResponseMessage(role="user", content="What is 6*7?")],
         messages=stored["messages"],
     )
     mock_inference_api.openai_chat_completion.reset_mock()
@@ -106,15 +88,15 @@ async def test_approved_call_runs_as_approved_before_inference(
 
     assert calc_server.invoke.await_count == 1
     assert calc_server.invoke.await_args.kwargs["tool_name"] == "run_calculator"
-    assert calc_server.invoke.await_args.kwargs["kwargs"] == {"expression": "2+2"}
+    assert calc_server.invoke.await_args.kwargs["kwargs"] == {"expression": "6*7"}
     calls = mock_inference_api.openai_chat_completion.call_args_list
     assert len(calls) == 1
     sent = calls[0].args[0].messages
     assert sent[-2].tool_calls[0].function.name == "run_calculator"
     assert sent[-2].tool_calls[0].function.arguments == _ASKED
-    assert (sent[-1].role, sent[-1].tool_call_id, sent[-1].content) == ("tool", sent[-2].tool_calls[0].id, "4")
+    assert (sent[-1].role, sent[-1].tool_call_id, sent[-1].content) == ("tool", sent[-2].tool_calls[0].id, "42")
     [call] = _mcp_calls(result)
-    assert (call.name, call.arguments, call.output, call.error) == ("run_calculator", _ASKED, "4", None)
+    assert (call.name, call.arguments, call.output, call.error) == ("run_calculator", _ASKED, "42", None)
     assert call.approval_request_id == request.id
     assert [item.type for item in result.output] == ["mcp_list_tools", "mcp_call", "message"]
     assert result.status == "completed"
@@ -146,7 +128,7 @@ async def test_approval_covers_only_the_approved_call(
     result, _ = await _create(openai_responses_impl, input=[_approval(request.id)], previous_response_id=first.id)
 
     assert calc_server.invoke.await_count == 1
-    assert calc_server.invoke.await_args.kwargs["kwargs"] == {"expression": "2+2"}
+    assert calc_server.invoke.await_args.kwargs["kwargs"] == {"expression": "6*7"}
     assert [call.arguments for call in _mcp_calls(result)] == [_ASKED]
     [asked_again] = [item for item in result.output if item.type == "mcp_approval_request"]
     assert asked_again.arguments == _OTHER
@@ -290,7 +272,7 @@ async def test_approval_in_replayed_input_is_acted_on_once(openai_responses_impl
     request = OpenAIResponseMCPApprovalRequest(
         id="approval_1", name="run_calculator", arguments=_ASKED, server_label="calc"
     )
-    turn = [OpenAIResponseMessage(role="user", content="What is 2+2?"), request, _approval(request.id)]
+    turn = [OpenAIResponseMessage(role="user", content="What is 6*7?"), request, _approval(request.id)]
     mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls([])
     result, _ = await _create(openai_responses_impl, input=turn)
     assert calc_server.invoke.await_count == 1

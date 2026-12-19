@@ -23,6 +23,7 @@ from ogx_api.openai_responses import (
     OpenAIResponseToolLimitReached,
 )
 from ogx_api.responses.models import CreateResponseRequest
+from ogx_api.tools import ToolInvocationResult
 from tests.unit.providers.responses.builtin.test_openai_responses_agent import _offered_tool_names
 from tests.unit.providers.responses.builtin.test_openai_responses_agent_capped import (
     _ANSWER,

@@ -1289,6 +1289,10 @@ class StreamingResponseOrchestrator:
         """Whether a chat tool name is a server-executed built-in or MCP tool."""
         return name in _SERVER_SIDE_BUILTIN_TOOL_NAMES or name in self.mcp_tool_to_server
 
+    def _holds_argument_events(self, tool_call: OpenAIChatCompletionToolCall | None) -> bool:
+        """A server-side call may be skipped or wait for approval, so its argument events wait until it runs."""
+        return bool(tool_call and tool_call.function and self._is_server_side_tool(tool_call.function.name))
+
     def _drop_server_calls(self, response: OpenAIChatCompletion) -> None:
         """On the answer turn, drop calls the server would run; calls for the caller's functions stay."""
         response_tools = self.ctx.response_tools or []
@@ -1677,6 +1681,7 @@ class StreamingResponseOrchestrator:
         message_item_id = f"msg_{uuid.uuid4()}"
         # Track tool call items for streaming events
         tool_call_item_ids: dict[int, str] = {}
+        held_argument_events: dict[int, list[OpenAIResponseObjectStream]] = {}
         # Track content parts for streaming events
         message_item_added_emitted = False
         content_part_emitted = False
@@ -1856,26 +1861,25 @@ class StreamingResponseOrchestrator:
                         # Stream tool call arguments as they arrive (differentiate between MCP and function calls)
                         if tool_call.function and tool_call.function.arguments:
                             tool_call_item_id = tool_call_item_ids[tool_call.index]  # type: ignore[index]
-                            self.sequence_number += 1
 
                             # Check if this is an MCP tool call
                             is_mcp_tool = tool_call.function.name and tool_call.function.name in self.mcp_tool_to_server
-                            if is_mcp_tool:
-                                # Emit MCP-specific argument delta event
-                                yield OpenAIResponseObjectStreamResponseMcpCallArgumentsDelta(
-                                    delta=tool_call.function.arguments,
-                                    item_id=tool_call_item_id,
-                                    output_index=len(output_messages),
-                                    sequence_number=self.sequence_number,
-                                )
+                            delta_event_cls = (
+                                OpenAIResponseObjectStreamResponseMcpCallArgumentsDelta
+                                if is_mcp_tool
+                                else OpenAIResponseObjectStreamResponseFunctionCallArgumentsDelta
+                            )
+                            delta_event = delta_event_cls(
+                                delta=tool_call.function.arguments,
+                                item_id=tool_call_item_id,
+                                output_index=len(output_messages),
+                                sequence_number=self.sequence_number + 1,
+                            )
+                            if self._holds_argument_events(response_tool_call):
+                                held_argument_events.setdefault(tool_call.index, []).append(delta_event)  # type: ignore[arg-type]
                             else:
-                                # Emit function call argument delta event
-                                yield OpenAIResponseObjectStreamResponseFunctionCallArgumentsDelta(
-                                    delta=tool_call.function.arguments,
-                                    item_id=tool_call_item_id,
-                                    output_index=len(output_messages),
-                                    sequence_number=self.sequence_number,
-                                )
+                                self.sequence_number += 1
+                                yield delta_event
 
                             # Accumulate arguments for final response (only for subsequent chunks)
                             if not is_new_tool_call and response_tool_call is not None:
@@ -1949,18 +1953,22 @@ class StreamingResponseOrchestrator:
 
             # Check if this is an MCP tool call
             is_mcp_tool = tool_call_name and tool_call_name in self.mcp_tool_to_server
-            self.sequence_number += 1
             done_event_cls = (
                 OpenAIResponseObjectStreamResponseMcpCallArgumentsDone
                 if is_mcp_tool
                 else OpenAIResponseObjectStreamResponseFunctionCallArgumentsDone
             )
-            yield done_event_cls(
+            done_event = done_event_cls(
                 arguments=final_arguments,
                 item_id=tool_call_item_id,
                 output_index=len(output_messages),
-                sequence_number=self.sequence_number,
+                sequence_number=self.sequence_number + 1,
             )
+            if self._holds_argument_events(tool_call):
+                held_argument_events.setdefault(tool_call_index, []).append(done_event)
+            else:
+                self.sequence_number += 1
+                yield done_event
 
         # Emit content_part.done event if text content was streamed (before content gets cleared)
         if content_part_emitted:
@@ -2043,6 +2051,7 @@ class StreamingResponseOrchestrator:
             reasoning_content="".join(reasoning_text_accumulated) if reasoning_text_accumulated else None,
             output_text="" if chat_response_tool_calls else citations.text,
             annotations=[] if chat_response_tool_calls else list(citations.annotations),
+            held_argument_events=held_argument_events,
         )
 
     def _function_call_identity(self, name: str | None) -> tuple[str, str | None]:
@@ -2178,10 +2187,13 @@ class StreamingResponseOrchestrator:
 
             # Find the item_id for this tool call
             matching_item_id = None
+            held_events: list[OpenAIResponseObjectStream] = []
             for index, item_id in tool_call_item_ids.items():
                 response_tool_call = response_tool_calls.get(index)
                 if response_tool_call and response_tool_call.id == tool_call.id:
                     matching_item_id = item_id
+                    if completion_result_data:
+                        held_events = completion_result_data.held_argument_events.get(index, [])
                     break
 
             # Use a fallback item_id if not found
@@ -2217,6 +2229,11 @@ class StreamingResponseOrchestrator:
                 output_index=len(output_messages),
                 sequence_number=self.sequence_number,
             )
+            for held_event in held_events:
+                self.sequence_number += 1
+                yield held_event.model_copy(
+                    update={"sequence_number": self.sequence_number, "output_index": len(output_messages)}
+                )
 
             # Execute tool call with streaming
             tool_call_log = None

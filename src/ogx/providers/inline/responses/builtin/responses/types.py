@@ -132,6 +132,8 @@ class ChatCompletionResult:
     # content after citation rewriting
     output_text: str = ""
     annotations: list[Annotation] = field(default_factory=list)
+    # Argument events of server-side tool calls by tool call index, sent only if the call runs
+    held_argument_events: dict[int, list[OpenAIResponseObjectStream]] = field(default_factory=dict)
 
     @property
     def content_text(self) -> str:

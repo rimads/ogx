@@ -421,3 +421,110 @@ class TestMcpEndpointSsrfValidation:
         assert "server_url is not set" in str(error_exc)
         assert result is None
         invoke_mcp_tool.assert_not_called()
+
+
+class TestExecuteToolSpan:
+    """Tool calls get a GenAI execute_tool span: an MCP error result or a raised error marks it ERROR,
+    and neither the arguments nor the result ever reach it."""
+
+    _ARGUMENT = "patient-argument-value"
+    _RESULT = "tool-result-text"
+
+    @pytest.fixture
+    def spans(self, monkeypatch):
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+        from ogx.providers.inline.responses.builtin.responses import tool_executor as tool_executor_module
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        monkeypatch.setattr(tool_executor_module, "tracer", provider.get_tracer("test"))
+        return exporter
+
+    async def _call_mcp_tool(self, tool_executor, monkeypatch, invoke_mcp_tool):
+        monkeypatch.setattr("ogx.providers.utils.tools.mcp.invoke_mcp_tool", invoke_mcp_tool)
+        tool_executor.trusted_mcp_endpoints.add("http://calc.example.com/mcp")
+        mcp_tool = OpenAIResponseInputToolMCP(server_label="calc", server_url="http://calc.example.com/mcp")
+        return await tool_executor._execute_tool(
+            function_name="run_calculator",
+            tool_kwargs={"expression": self._ARGUMENT},
+            ctx=None,
+            mcp_tool_to_server={"run_calculator": mcp_tool},
+            tool_call_id="call_7",
+        )
+
+    def _only_span(self, spans):
+        (span,) = spans.get_finished_spans()
+        assert span.name == "execute_tool run_calculator"
+        assert span.attributes["gen_ai.operation.name"] == "execute_tool"
+        assert span.attributes["gen_ai.tool.name"] == "run_calculator"
+        assert span.attributes["gen_ai.tool.call.id"] == "call_7"
+        assert span.attributes["gen_ai.tool.type"] == "extension"
+        assert span.attributes["server_label"] == "calc"
+        values = [str(v) for v in span.attributes.values()] + [str(span.status.description)]
+        values += [str(e.attributes) for e in span.events]
+        assert not any(self._ARGUMENT in v or self._RESULT in v or "calc is down" in v for v in values)
+        return span
+
+    async def test_successful_call(self, tool_executor, monkeypatch, spans):
+        from opentelemetry.trace import StatusCode
+
+        invoke = AsyncMock(return_value=ToolInvocationResult(content=[TextContentItem(text=self._RESULT)]))
+        error_exc, _ = await self._call_mcp_tool(tool_executor, monkeypatch, invoke)
+
+        assert error_exc is None
+        span = self._only_span(spans)
+        assert span.status.status_code == StatusCode.UNSET
+        assert span.attributes["ogx.tool.result_size_bytes"] == len(self._RESULT)
+        assert "error.type" not in span.attributes
+
+    async def test_mcp_error_result_marks_the_span_failed(self, tool_executor, monkeypatch, spans):
+        """MCP answers a failed tool with isError inside a successful call; the span must still show it."""
+        from mcp import types as mcp_types
+        from opentelemetry.trace import StatusCode
+
+        from ogx.providers.utils.tools.mcp import _parse_mcp_result
+
+        failed = mcp_types.CallToolResult(content=[mcp_types.TextContent(type="text", text=self._RESULT)], isError=True)
+        invoke = AsyncMock(return_value=_parse_mcp_result(failed))
+        await self._call_mcp_tool(tool_executor, monkeypatch, invoke)
+
+        span = self._only_span(spans)
+        assert span.status.status_code == StatusCode.ERROR
+        assert span.attributes["error.type"] == "tool_error"
+
+    async def test_raising_tool_marks_the_span_failed_without_its_message(self, tool_executor, monkeypatch, spans):
+        from opentelemetry.trace import StatusCode
+
+        invoke = AsyncMock(side_effect=RuntimeError(f"calc is down for {self._ARGUMENT}"))
+        error_exc, result = await self._call_mcp_tool(tool_executor, monkeypatch, invoke)
+
+        assert isinstance(error_exc, RuntimeError)
+        assert result is None
+        span = self._only_span(spans)
+        assert span.status.status_code == StatusCode.ERROR
+        assert span.attributes["error.type"] == "RuntimeError"
+        assert not span.events
+
+    async def test_blocked_endpoint_gets_a_failed_span(self, tool_executor, monkeypatch, spans):
+        from opentelemetry.trace import StatusCode
+
+        invoke = AsyncMock()
+        monkeypatch.setattr("ogx.providers.utils.tools.mcp.invoke_mcp_tool", invoke)
+        mcp_tool = OpenAIResponseInputToolMCP(server_label="calc", server_url="http://127.0.0.1:5199/sse")
+        error_exc, _ = await tool_executor._execute_tool(
+            function_name="run_calculator",
+            tool_kwargs={"expression": self._ARGUMENT},
+            ctx=None,
+            mcp_tool_to_server={"run_calculator": mcp_tool},
+            tool_call_id="call_7",
+        )
+
+        assert isinstance(error_exc, ValueError)
+        invoke.assert_not_called()
+        span = self._only_span(spans)
+        assert span.status.status_code == StatusCode.ERROR
+        assert span.attributes["error.type"] == "ValueError"

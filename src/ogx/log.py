@@ -111,6 +111,8 @@ CATEGORIES = [
     "connectors",
     "messages",
     "interactions",
+    # One line per Responses call, so a deployment can keep it while silencing the rest.
+    "responses_summary",
 ]
 UNCATEGORIZED = "uncategorized"
 

@@ -27,6 +27,7 @@ from ogx_api.openai_responses import (
     OpenAIResponseOutputMessageMCPListTools,
     OpenAIResponseOutputMessageReasoningItem,
     OpenAIResponseOutputMessageWebSearchToolCall,
+    OpenAIResponseToolLimitReached,
 )
 from ogx_api.schema_utils import json_schema_type, register_schema
 
@@ -73,6 +74,7 @@ ConversationItem = Annotated[
     | OpenAIResponseOutputMessageMCPCall
     | OpenAIResponseOutputMessageMCPListTools
     | OpenAIResponseOutputMessageReasoningItem
+    | OpenAIResponseToolLimitReached
     | OpenAIResponseCompaction,
     Field(discriminator="type"),
 ]

@@ -7,7 +7,7 @@
 import asyncio
 import json
 import re
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -55,7 +55,7 @@ from ogx_api import (
     WebSearchSource,
 )
 
-from .citations import REPLAYED_WEB_CALLS, CitationRegistry, escape_markers
+from .citations import REPLAYED_WEB_CALLS, CitationRegistry, escape_markers, map_text
 from .types import ChatCompletionContext, ToolExecutionResult
 
 logger = get_logger(name=__name__, category="agents::builtin")
@@ -197,20 +197,8 @@ def show_replayed_web_calls(
         texts = [content] if isinstance(content, str) else [part.text for part in content]
         if any(text.startswith(_UNTRUSTED_TOOL_OUTPUT_HEADER) for text in texts):
             continue
-        shown = _map_text(content, lambda text: citations.number_replayed(escape_markers(text)))
+        shown = map_text(content, lambda text: citations.number_replayed(escape_markers(text)))
         messages[i] = message.model_copy(update={"content": _wrap_untrusted_tool_output(shown)})
-
-
-def _map_text(content: str | list[Any], change: Callable[[str], str]) -> str | list[Any]:
-    """content with change applied to its text, a string or each text part."""
-    if isinstance(content, str):
-        return change(content)
-    return [
-        part.model_copy(update={"text": change(part.text)})
-        if isinstance(part, OpenAIChatCompletionContentPartTextParam)
-        else part
-        for part in content
-    ]
 
 
 class ToolExecutor:
@@ -785,7 +773,7 @@ class ToolExecutor:
             else:
                 raise ValueError(f"Unknown result content type: {type(result_content)}")
             if function.name == "web_search" and ctx is not None and ctx.citations:
-                msg_content = _map_text(msg_content, escape_markers)
+                msg_content = map_text(msg_content, escape_markers)
             listed = (
                 ctx.citations.source_list(cited)
                 if cited and ctx.citations and ctx.response_format.type == "text"

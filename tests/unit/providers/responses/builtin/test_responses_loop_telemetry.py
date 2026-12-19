@@ -23,10 +23,8 @@ from ogx_api.common.errors import ModelNotFoundError
 from ogx_api.openai_responses import OpenAIResponseInputToolMCP, OpenAIResponseInputToolWebSearch
 from ogx_api.responses.models import CreateResponseRequest
 from ogx_api.tools import ToolInvocationResult
-from tests.unit.providers.responses.builtin.test_openai_responses_agent_capped import (
-    _create_with_calc,
-    _scripted_tool_calls,
-)
+from tests.unit.providers.responses.builtin.test_openai_responses_agent_capped import _scripted_tool_calls
+from tests.unit.providers.responses.builtin.test_openai_responses_tool_limits import _create_with_calc
 
 _MARKER = "private-marker-7f3a"
 _SUMMARY_LOGGER = "ogx.responses.summary"
@@ -116,6 +114,20 @@ async def test_counts_turns_and_tool_calls(
     assert summary["finish_reason"] == "stop"
     # The marker is in both the tool arguments and the tool result; neither may reach the line.
     assert _MARKER not in str(summary) and "Test input" not in str(summary)
+
+
+async def test_calls_skipped_by_a_tool_limit_are_not_counted(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server, recorded
+):
+    _, tool_calls, _, _ = recorded
+    mock_inference_api.openai_chat_completion.side_effect = _calls_with_marker(3)
+
+    result = await _create_with_calc(openai_responses_impl, metadata={"avey_tool_limits": "calc=1"})
+
+    assert result.status == "completed"
+    assert calc_server.invoke.await_count == 1
+    # tool_calls counts calls that ran; a skipped one never reaches the executor.
+    tool_calls.assert_called_once_with(1, {"model": "gpt-4o", "outcome": "completed"})
 
 
 async def test_turn_limit_is_counted(

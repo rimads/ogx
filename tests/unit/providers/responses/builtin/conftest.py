@@ -113,8 +113,8 @@ def web_search_tool(openai_responses_impl, mock_tool_runtime_api):
 
 @pytest.fixture
 def calc_server(openai_responses_impl, web_search_tool):
-    """A calc MCP server under a trusted prefix and listed as uncapped, next to the tool runtime web_search."""
-    openai_responses_impl.uncapped_mcp_labels = ["calc"]
+    """A calc MCP server under a trusted prefix and listed as soft-fail, next to the tool runtime web_search."""
+    openai_responses_impl.soft_fail_mcp_labels = ["calc"]
     openai_responses_impl.tool_executor.trusted_mcp_url_prefixes = ["http://calc.example.com/mcp/"]
     list_patch = patch("ogx.providers.inline.responses.builtin.responses.streaming.list_mcp_tools")
     invoke_patch = patch("ogx.providers.utils.tools.mcp.invoke_mcp_tool", new_callable=AsyncMock)

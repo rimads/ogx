@@ -699,6 +699,7 @@ paths:
                 - $ref: '#/components/schemas/OpenAIResponseOutputMessageMCPCall'
                 - $ref: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
                 - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+                - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
                 - $ref: '#/components/schemas/OpenAIResponseCompaction'
                 discriminator:
                   propertyName: type
@@ -713,6 +714,7 @@ paths:
                     mcp_call: '#/components/schemas/OpenAIResponseOutputMessageMCPCall'
                     mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
                     reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+                    tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
                     compaction: '#/components/schemas/OpenAIResponseCompaction'
                 title: Response Retrieve Item V1 Conversations  Conversation Id  Items  Item Id  Get
         '400':
@@ -5116,6 +5118,7 @@ components:
           mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
           message: '#/components/schemas/OpenAIResponseMessage'
           reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+          tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
           web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
         propertyName: type
       oneOf:
@@ -5139,9 +5142,11 @@ components:
         title: OpenAIResponseOutputMessageMCPListTools
       - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
         title: OpenAIResponseOutputMessageReasoningItem
+      - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+        title: OpenAIResponseToolLimitReached
       - $ref: '#/components/schemas/OpenAIResponseCompaction'
         title: OpenAIResponseCompaction
-      title: OpenAIResponseMessage | ... (11 variants)
+      title: OpenAIResponseMessage | ... (12 variants)
     OpenAIResponseAnnotationCitation:
       properties:
         type:
@@ -5771,6 +5776,8 @@ components:
                 title: OpenAIResponseOutputMessageMCPListTools
               - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
                 title: OpenAIResponseOutputMessageReasoningItem
+              - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+                title: OpenAIResponseToolLimitReached
               - $ref: '#/components/schemas/OpenAIResponseCompaction'
                 title: OpenAIResponseCompaction
               discriminator:
@@ -5786,8 +5793,9 @@ components:
                   mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
                   message: '#/components/schemas/OpenAIResponseMessage'
                   reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+                  tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
                   web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
-              title: OpenAIResponseMessage | ... (11 variants)
+              title: OpenAIResponseMessage | ... (12 variants)
             type: array
           - type: 'null'
           description: Initial items to include in the conversation context.
@@ -5897,6 +5905,8 @@ components:
               title: OpenAIResponseOutputMessageMCPListTools
             - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
               title: OpenAIResponseOutputMessageReasoningItem
+            - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+              title: OpenAIResponseToolLimitReached
             - $ref: '#/components/schemas/OpenAIResponseCompaction'
               title: OpenAIResponseCompaction
             discriminator:
@@ -5912,8 +5922,9 @@ components:
                 mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
                 message: '#/components/schemas/OpenAIResponseMessage'
                 reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+                tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
                 web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
-            title: OpenAIResponseMessage | ... (11 variants)
+            title: OpenAIResponseMessage | ... (12 variants)
           type: array
           title: Data
           description: List of conversation items
@@ -5964,6 +5975,8 @@ components:
               title: OpenAIResponseOutputMessageMCPListTools
             - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
               title: OpenAIResponseOutputMessageReasoningItem
+            - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+              title: OpenAIResponseToolLimitReached
             - $ref: '#/components/schemas/OpenAIResponseCompaction'
               title: OpenAIResponseCompaction
             discriminator:
@@ -5979,8 +5992,9 @@ components:
                 mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
                 message: '#/components/schemas/OpenAIResponseMessage'
                 reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+                tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
                 web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
-            title: OpenAIResponseMessage | ... (11 variants)
+            title: OpenAIResponseMessage | ... (12 variants)
           type: array
           maxItems: 20
           title: Items
@@ -6667,6 +6681,7 @@ components:
             mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
             message: '#/components/schemas/OpenAIResponseMessage'
             reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+            tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
             web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
           propertyName: type
         oneOf:
@@ -6686,7 +6701,9 @@ components:
           title: OpenAIResponseMCPApprovalRequest
         - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
           title: OpenAIResponseOutputMessageReasoningItem
-        title: OpenAIResponseMessage | ... (8 variants)
+        - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+          title: OpenAIResponseToolLimitReached
+        title: OpenAIResponseMessage | ... (9 variants)
       - $ref: '#/components/schemas/OpenAIResponseInputFunctionToolCallOutput'
         title: OpenAIResponseInputFunctionToolCallOutput
       - $ref: '#/components/schemas/OpenAIResponseMCPApprovalResponse'
@@ -7013,6 +7030,7 @@ components:
           mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
           message: '#/components/schemas/OpenAIResponseMessage'
           reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+          tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
           web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
         propertyName: type
       oneOf:
@@ -7032,7 +7050,9 @@ components:
         title: OpenAIResponseMCPApprovalRequest
       - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
         title: OpenAIResponseOutputMessageReasoningItem
-      title: OpenAIResponseMessage | ... (8 variants)
+      - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+        title: OpenAIResponseToolLimitReached
+      title: OpenAIResponseMessage | ... (9 variants)
     OpenAIResponsePrompt:
       properties:
         id:
@@ -8089,6 +8109,7 @@ components:
               mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
               message: '#/components/schemas/OpenAIResponseMessage'
               reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+              tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
               web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
             propertyName: type
           oneOf:
@@ -8108,7 +8129,9 @@ components:
             title: OpenAIResponseMCPApprovalRequest
           - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
             title: OpenAIResponseOutputMessageReasoningItem
-          title: OpenAIResponseMessage | ... (8 variants)
+          - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+            title: OpenAIResponseToolLimitReached
+          title: OpenAIResponseMessage | ... (9 variants)
         output_index:
           title: Output Index
           type: integer
@@ -8143,6 +8166,7 @@ components:
               mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
               message: '#/components/schemas/OpenAIResponseMessage'
               reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+              tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
               web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
             propertyName: type
           oneOf:
@@ -8162,7 +8186,9 @@ components:
             title: OpenAIResponseMCPApprovalRequest
           - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
             title: OpenAIResponseOutputMessageReasoningItem
-          title: OpenAIResponseMessage | ... (8 variants)
+          - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+            title: OpenAIResponseToolLimitReached
+          title: OpenAIResponseMessage | ... (9 variants)
         output_index:
           title: Output Index
           type: integer
@@ -10898,6 +10924,8 @@ components:
                     title: OpenAIResponseMCPApprovalRequest
                   - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
                     title: OpenAIResponseOutputMessageReasoningItem
+                  - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+                    title: OpenAIResponseToolLimitReached
                   discriminator:
                     propertyName: type
                     mapping:
@@ -10908,8 +10936,9 @@ components:
                       mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
                       message: '#/components/schemas/OpenAIResponseMessage'
                       reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+                      tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
                       web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
-                  title: OpenAIResponseMessage | ... (8 variants)
+                  title: OpenAIResponseMessage | ... (9 variants)
                 - $ref: '#/components/schemas/OpenAIResponseInputFunctionToolCallOutput'
                   title: OpenAIResponseInputFunctionToolCallOutput
                 - $ref: '#/components/schemas/OpenAIResponseMCPApprovalResponse'
@@ -11109,6 +11138,8 @@ components:
                   title: OpenAIResponseMCPApprovalRequest
                 - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
                   title: OpenAIResponseOutputMessageReasoningItem
+                - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+                  title: OpenAIResponseToolLimitReached
                 discriminator:
                   propertyName: type
                   mapping:
@@ -11119,8 +11150,9 @@ components:
                     mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
                     message: '#/components/schemas/OpenAIResponseMessage'
                     reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+                    tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
                     web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
-                title: OpenAIResponseMessage | ... (8 variants)
+                title: OpenAIResponseMessage | ... (9 variants)
               - $ref: '#/components/schemas/OpenAIResponseInputFunctionToolCallOutput'
                 title: OpenAIResponseInputFunctionToolCallOutput
               - $ref: '#/components/schemas/OpenAIResponseMCPApprovalResponse'
@@ -12351,6 +12383,29 @@ components:
       type: object
       title: OpenAIResponseTextFormat
       description: Configuration for Responses API text format.
+    OpenAIResponseToolLimitReached:
+      properties:
+        id:
+          type: string
+          title: Id
+        type:
+          type: string
+          title: Type
+          enum:
+          - tool_limit_reached
+        tool:
+          anyOf:
+          - type: string
+          - type: 'null'
+        limit:
+          anyOf:
+          - type: integer
+          - type: 'null'
+      type: object
+      required:
+      - id
+      title: OpenAIResponseToolLimitReached
+      description: A tool reached its per-response call limit; later calls to it were skipped, not run.
     OpenAIResponseUsageInputTokensDetails:
       properties:
         cached_tokens:
@@ -15831,6 +15886,7 @@ components:
                 mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
                 message: '#/components/schemas/OpenAIResponseMessage'
                 reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+                tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
                 web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
               propertyName: type
             oneOf:
@@ -15854,9 +15910,11 @@ components:
               title: OpenAIResponseOutputMessageMCPListTools
             - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
               title: OpenAIResponseOutputMessageReasoningItem
+            - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+              title: OpenAIResponseToolLimitReached
             - $ref: '#/components/schemas/OpenAIResponseCompaction'
               title: OpenAIResponseCompaction
-            title: OpenAIResponseMessage | ... (11 variants)
+            title: OpenAIResponseMessage | ... (12 variants)
           maxItems: 20
           title: Items
           type: array
@@ -16249,6 +16307,8 @@ components:
           title: OpenAIResponseMCPApprovalRequest
         - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
           title: OpenAIResponseOutputMessageReasoningItem
+        - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+          title: OpenAIResponseToolLimitReached
         discriminator:
           propertyName: type
           mapping:
@@ -16259,9 +16319,10 @@ components:
             mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
             message: '#/components/schemas/OpenAIResponseMessage'
             reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+            tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
             web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
         x-stainless-naming: OpenAIResponseMessageOutputOneOf
-        title: OpenAIResponseMessage | ... (8 variants)
+        title: OpenAIResponseMessage | ... (9 variants)
       - $ref: '#/components/schemas/OpenAIResponseInputFunctionToolCallOutput'
         title: OpenAIResponseInputFunctionToolCallOutput
       - $ref: '#/components/schemas/OpenAIResponseMCPApprovalResponse'
@@ -16288,6 +16349,8 @@ components:
         title: OpenAIResponseMCPApprovalRequest
       - $ref: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
         title: OpenAIResponseOutputMessageReasoningItem
+      - $ref: '#/components/schemas/OpenAIResponseToolLimitReached'
+        title: OpenAIResponseToolLimitReached
       discriminator:
         propertyName: type
         mapping:
@@ -16298,9 +16361,10 @@ components:
           mcp_list_tools: '#/components/schemas/OpenAIResponseOutputMessageMCPListTools'
           message: '#/components/schemas/OpenAIResponseMessage'
           reasoning: '#/components/schemas/OpenAIResponseOutputMessageReasoningItem'
+          tool_limit_reached: '#/components/schemas/OpenAIResponseToolLimitReached'
           web_search_call: '#/components/schemas/OpenAIResponseOutputMessageWebSearchToolCall'
       x-stainless-naming: OpenAIResponseOutputItem
-      title: OpenAIResponseMessage | ... (8 variants)
+      title: OpenAIResponseMessage | ... (9 variants)
     ChatCompletionMessageToolCall:
       properties:
         id:

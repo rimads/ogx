@@ -150,15 +150,15 @@ class BuiltinResponsesImpl(Responses):
             memory_config=self.config.memory_config,
             citations_config=self.config.citations_config,
             trusted_mcp_url_prefixes=self.config.trusted_mcp_url_prefixes,
-            uncapped_mcp_labels=self.config.uncapped_mcp_labels,
-            uncapped_mcp_list_timeout_seconds=self.config.uncapped_mcp_list_timeout_seconds,
+            soft_fail_mcp_labels=self.config.soft_fail_mcp_labels,
+            soft_fail_mcp_list_timeout_seconds=self.config.soft_fail_mcp_list_timeout_seconds,
         )
         await self.openai_responses_impl.initialize()
         for prefix in self.config.trusted_mcp_url_prefixes:
             (scheme, host, port), path = parse_trusted_url_prefix(prefix)
             logger.info("Trusting MCP server_url prefix", scheme=scheme, host=host, port=port, path=path)
-        if self.config.uncapped_mcp_labels:
-            logger.info("MCP labels exempt from max_tool_calls", labels=self.config.uncapped_mcp_labels)
+        if self.config.soft_fail_mcp_labels:
+            logger.info("MCP labels dropped instead of failing when unlisted", labels=self.config.soft_fail_mcp_labels)
 
     async def shutdown(self) -> None:
         if self.openai_responses_impl is not None:

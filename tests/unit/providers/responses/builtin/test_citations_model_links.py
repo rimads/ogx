@@ -59,13 +59,13 @@ def _model_links(chunks: list[str], shown: bool = True):
             f"CDC RSV vaccine guidance for adults — [{CDC}]({CDC})",
             f"CDC RSV vaccine guidance for adults — {_link(CDC, 'cdc.gov')}",
             [CDC],
-            "CDC RSV vaccine guidance for adults — ",
+            "CDC RSV vaccine guidance for adults —",
         ),
         (
             f"- ([cdc.gov]({CDC})) CDC — RSV vaccine clinical guidance for adults: {CDC}",
             f"- {_link(CDC, 'cdc.gov')} CDC — RSV vaccine clinical guidance for adults: {_link(CDC, 'cdc.gov')}",
             [CDC, CDC],
-            "- (cdc.gov) CDC — RSV vaccine clinical guidance for adults: ",
+            "- (cdc.gov) CDC — RSV vaccine clinical guidance for adults:",
         ),
     ],
 )
@@ -78,10 +78,10 @@ def test_a_model_written_link_is_kept_only_for_a_shown_source(answer, shown, cit
     "answer,text,cited",
     [
         (f"![chart]({CDC})", f"chart {_link(CDC, 'cdc.gov')}", [CDC]),
-        ("![chart](https://made.up/x.png) and ![https://made.up/](https://made.up/)", "chart and ", []),
+        ("![chart](https://made.up/x.png) and ![https://made.up/](https://made.up/)", "chart and", []),
         (f"See <{CDC}>.", f"See {_link(CDC, 'cdc.gov')}.", [CDC]),
-        ("See <https://made.up/page>.", "See .", []),
-        ("See https://made.up/page. And HTTP://made.up/x, too", "See . And , too", []),
+        ("See <https://made.up/page>.", "See.", []),
+        ("See https://made.up/page. And HTTP://made.up/x, too", "See. And, too", []),
         (f"Read {CDC}.", f"Read {_link(CDC, 'cdc.gov')}.", [CDC]),
         (
             "Read [the guide](https://made.up/rsv) or ([cdc.gov](https://made.up/x)).",
@@ -95,13 +95,49 @@ def test_a_model_written_link_is_kept_only_for_a_shown_source(answer, shown, cit
         ),
         ("Read [see https://made.up/x here](https://made.up/y).", "Read see  here.", []),
         ("Bad [a](javascript:alert(1)) [b]() [c](/x) [d](//made.up/w_(x)_y)", "Bad a b c d", []),
-        ("`[a](https://made.up/)` and\n```\nhttps://made.up/ <https://made.up/>\n```\n", None, []),
+        ("Source (https://made.up/x). Or [1](https://made.up/y).", "Source. Or.", []),
+        (
+            f"See [1]({CDC}) and [[2]]({MMWR}).",
+            f"See {_link(CDC, 'cdc.gov')} and {_link(MMWR, 'cdc.gov')}.",
+            [CDC, MMWR],
+        ),
+        ("X <ftp://made.up/x> <//made.up/y> <mailto:a@made.up> <javascript:alert(1)> <data:text/html,x> y", "X y", []),
+        ("<li>Fact</li> <br/> <a:b>", None, []),
+        ("`[a](https://made.up/) <ftp://made.up/>` and\n```\nhttps://made.up/ <https://made.up/>\n```\n", None, []),
         ("Notes [draft](", "Notes [draft](", []),
         ("Notes [draft](https://made.up/rsv", "Notes [draft](", []),
     ],
 )
 def test_model_written_links(answer, text, cited):
     assert _model_links([answer]) == (answer if text is None else text, cited)
+
+
+UNDERSCORED = "https://y.com/page_"
+WIKI = "https://en.wikipedia.org/wiki/A_(b)"
+
+
+# A bare URL may end in "_" or hold one pair of parentheses; the sentence keeps punctuation that is not the source's.
+@pytest.mark.parametrize(
+    "answer,text,cited",
+    [
+        (f"See {UNDERSCORED} now", "See {0} now", [UNDERSCORED]),
+        (f"See {UNDERSCORED}.", "See {0}.", [UNDERSCORED]),
+        (f"See {WIKI} now", "See {1} now", [WIKI]),
+        (f"Read ({WIKI}).", "Read {1}.", [WIKI]),
+        ("See https://en.wikipedia.org/wiki/C_(d) now", "See now", []),
+    ],
+)
+def test_bare_urls_keep_their_underscores_and_parentheses(answer, text, cited):
+    registry = CitationRegistry()
+    for url in (UNDERSCORED, WIKI):
+        registry.add(url, None)
+    links = [f"([{s.label}]({s.target}))" for s in registry.sources.values()]
+    rnd = random.Random(0)
+    for size in [len(answer), *(rnd.randint(1, 3) for _ in range(10))]:
+        rewriter = CitationRewriter({}, registry)
+        sent = "".join(rewriter.feed(answer[i : i + size])[0] for i in range(0, len(answer), size))
+        sent += rewriter.finish()[0]
+        assert (sent, [a.url for a in rewriter.annotations]) == (text.format(*links), cited)
 
 
 def test_a_copied_citation_link_matches_its_escaped_target():
@@ -114,6 +150,7 @@ def test_a_copied_citation_link_matches_its_escaped_target():
 
 def test_model_written_links_stay_when_web_citations_are_off():
     answer = f"[CDC]({CDC}) ([cdc.gov](https://made.up/)) ![x](https://made.up/x.png) <https://made.up/> https://made.up/ [1]"
+    answer += " (https://made.up/a_(b)) <ftp://made.up/> [1](https://made.up/)"
     rewriter = CitationRewriter({}, None)
     sent = "".join(rewriter.feed(c)[0] for c in answer) + rewriter.finish()[0]
     assert (sent, rewriter.annotations) == (answer, [])
@@ -192,7 +229,9 @@ def _history_registry() -> CitationRegistry:
         (f"In the group([cdc.gov]({CDC})).", "In the group [1]."),
         (f"Guide ([example.com]({AMP.replace('&', chr(92) + '&')})).", "Guide [3]."),
         ("See [the guide](https://made.up/rsv) or ([cdc.gov](https://made.up/x)).", "See the guide or (cdc.gov)."),
-        ("Also https://made.up/page. And ![chart](https://made.up/x.png)", "Also . And chart"),
+        ("Also https://made.up/page. And ![chart](https://made.up/x.png)", "Also. And chart"),
+        (f"Source (https://made.up/x). See [1]({CDC}) and [[2]]({MMWR}).", "Source. See [1] and [2]."),
+        ("X <ftp://made.up/x> <//made.up/y> <mailto:a@made.up> https://en.wikipedia.org/wiki/A_(b) y", "X y"),
         (f"Code `[a]({CDC})` and\n```\n{CDC} https://made.up/\n```\n", None),
     ],
 )

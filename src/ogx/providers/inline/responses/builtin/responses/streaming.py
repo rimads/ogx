@@ -14,7 +14,7 @@ from typing import Any
 from openai import APIStatusError
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.shared_params import FunctionDefinition
-from opentelemetry import trace
+from opentelemetry import metrics, trace
 
 from ogx.log import get_logger
 from ogx.providers.utils.common.url_validation import matches_trusted_url_prefix
@@ -22,6 +22,7 @@ from ogx.providers.utils.inference.openai_compat import convert_tooldef_to_opena
 from ogx.providers.utils.inference.prompt_adapter import interleaved_content_as_str
 from ogx.providers.utils.inference.stream_utils import close_async_stream
 from ogx.providers.utils.tools.mcp import list_mcp_tools, validate_mcp_endpoint
+from ogx.telemetry.constants import RESPONSES_MCP_SOFT_FAIL_TOTAL
 from ogx_api import (
     AllowedToolsFilter,
     ApprovalFilter,
@@ -145,6 +146,12 @@ from .utils import (
 logger = get_logger(name=__name__, category="agents::builtin")
 tracer = trace.get_tracer(__name__)
 
+_mcp_soft_fail_total = metrics.get_meter("ogx.responses", version="1.0.0").create_counter(
+    name=RESPONSES_MCP_SOFT_FAIL_TOTAL,
+    description="MCP tool listings that failed and were skipped for a soft-fail label",
+    unit="1",
+)
+
 
 class _InferenceResult:
     """Mutable result container for _run_inference_loop."""
@@ -264,7 +271,9 @@ def parse_tool_limits(value: str | None) -> dict[str, int]:
     limits: dict[str, int] = {}
     for part in (value or "").split(","):
         name, sep, number = part.partition("=")
-        if sep and name.strip() and number.strip().isdigit():
+        number = number.strip()
+        # isdigit alone accepts digits like "²" that int() rejects.
+        if sep and name.strip() and number.isascii() and number.isdigit():
             limits[name.strip()] = int(number)
     return limits
 
@@ -779,6 +788,8 @@ class StreamingResponseOrchestrator:
         n_iter = 0
         n_hallucinated_retries = 0
         last_completion_result: ChatCompletionResult | None = None
+        # Set after a turn whose server-side calls were all skipped: the next turn gets no tools.
+        force_answer = False
 
         try:
             while True:
@@ -860,6 +871,13 @@ class StreamingResponseOrchestrator:
                         and self._is_used_up(chat_tool_choice.get("function", {}).get("name"), function_names, over_cap)
                     ):
                         chat_tool_choice = None
+                    web_nudge = self._web_limit_nudge(remaining)
+                    if web_nudge:
+                        request_messages = [*request_messages, OpenAIUserMessageParam(content=web_nudge)]
+                if force_answer:
+                    effective_tools, chat_tool_choice, remaining, tools_dropped = None, None, [], True
+                    reached_prompt, retry_prompt = _MAX_TOOL_CALLS_REACHED_PROMPT, _MAX_TOOL_CALLS_RETRY_PROMPT
+                    request_messages = [*cited_messages, OpenAIUserMessageParam(content=reached_prompt)]
 
                 logprobs = (
                     True
@@ -1018,6 +1036,7 @@ class StreamingResponseOrchestrator:
                             )
                         )
                 # Execute tool calls and coordinate results
+                executed_before = self.accumulated_builtin_tool_calls
                 async for stream_event in self._coordinate_tool_execution(
                     function_tool_calls,
                     non_function_tool_calls,
@@ -1027,6 +1046,8 @@ class StreamingResponseOrchestrator:
                 ):
                     yield stream_event
                 messages = next_turn_messages
+                if force_answer:
+                    break
                 if not function_tool_calls and not non_function_tool_calls and not has_hallucinated_retries:
                     break
                 if tools_dropped and not remaining and non_function_tool_calls and not function_tool_calls:
@@ -1050,6 +1071,15 @@ class StreamingResponseOrchestrator:
                 if function_tool_calls:
                     logger.info("Exiting inference loop since there is a function (client-side) tool call")
                     break
+                if (
+                    non_function_tool_calls
+                    and not has_hallucinated_retries
+                    and self.accumulated_builtin_tool_calls == executed_before
+                ):
+                    # Every call was skipped; with other tools still offered the model can repeat this until
+                    # max_infer_iters, so the next turn has no tools and must answer.
+                    logger.info("Every server-side tool call was skipped, asking for an answer without tools")
+                    force_answer = True
 
                 n_iter += 1
                 # After first iteration, reset tool_choice to "auto" to let model decide freely
@@ -1262,6 +1292,17 @@ class StreamingResponseOrchestrator:
             # One function serves searches and page reads, so it stays while either has calls left.
             return self._limit_reached("web_search") and self._limit_reached("web_page")
         return self._limit_reached(self._tool_limit_key(name, None))
+
+    def _web_limit_nudge(self, offered: list[str]) -> str | None:
+        """Tell the model which half of the shared web_search function is used up while the other half is left."""
+        if "web_search" not in offered or "web_search" in self.mcp_tool_to_server:
+            return None
+        searches_done, pages_done = self._limit_reached("web_search"), self._limit_reached("web_page")
+        if searches_done and not pages_done:
+            return "Web searches are used up for this response; you may still open pages with web_search and a url."
+        if pages_done and not searches_done:
+            return "Opening pages is used up for this response; you may still search with web_search and a query."
+        return None
 
     def _tool_limit_key(self, name: str | None, arguments: str | None) -> str | None:
         """The avey_tool_limits name a call counts toward: web_page, web_search, file_search or the MCP label."""
@@ -2417,12 +2458,16 @@ class StreamingResponseOrchestrator:
         except Exception as e:
             if tool_defs is None and self._has_soft_fail_label(mcp_tool):
                 # By label alone, so a server_url outside the trusted prefix (e.g. a mismatched port) also degrades.
+                timed_out = isinstance(e, TimeoutError)
                 logger.warning(
                     "Failed to list MCP tools, continuing without this server",
                     server_label=mcp_tool.server_label,
                     server_url=mcp_tool.server_url,
-                    timed_out=isinstance(e, TimeoutError),
+                    timed_out=timed_out,
                     error=str(e) or type(e).__name__,
+                )
+                _mcp_soft_fail_total.add(
+                    1, {"server_label": mcp_tool.server_label, "reason": "timeout" if timed_out else "error"}
                 )
                 self.sequence_number += 1
                 yield OpenAIResponseObjectStreamResponseMcpListToolsFailed(sequence_number=self.sequence_number)

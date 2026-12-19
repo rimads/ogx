@@ -95,10 +95,8 @@ def _skipped(call, tool_call_id):
 async def test_tool_limit_skips_later_calls_and_reports_once(
     openai_responses_impl, mock_inference_api, mock_responses_store, web_search_tool, calc_server, stream
 ):
-    """Past calc's limit its calls are skipped, it is no longer offered, one item names it, and the answer completes."""
-    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
-        ["run_calculator", "run_calculator", "run_calculator", "run_calculator"]
-    )
+    """Past calc's limit a call is skipped, one item names it, and the next turn answers without tools."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(["run_calculator"] * 3)
 
     created = await _create_with_calc(
         openai_responses_impl, stream=stream, metadata={"avey_tool_limits": "calc=2,web_search=5", "trace": "t1"}
@@ -107,11 +105,12 @@ async def test_tool_limit_skips_later_calls_and_reports_once(
 
     assert calc_server.invoke.await_count == 2
     calls = mock_inference_api.openai_chat_completion.call_args_list
-    assert len(calls) == 5
+    assert len(calls) == 4
     assert sorted(_offered_tool_names(calls[1])) == ["run_calculator", "web_search"]
-    for call in calls[2:]:
-        assert _offered_tool_names(call) == ["web_search"]
+    assert _offered_tool_names(calls[2]) == ["web_search"]
     assert "reached for: run_calculator" in calls[2].args[0].messages[-1].content
+    assert calls[3].args[0].tools is None
+    assert calls[3].args[0].messages[-1].content == _MAX_TOOL_CALLS_REACHED_PROMPT
     assert "calc call limit (2)" in _skipped(calls[3], "call_2_0")[0].content
     assert _calls_made(result) == ["mcp_call", "mcp_call"]
     assert _limits_reached(result) == [("calc", 2)]
@@ -136,7 +135,7 @@ async def test_max_tool_calls_still_caps_all_tools_with_tool_limits(
 ):
     """A skip past a tool's own limit is not counted; max_tool_calls still stops every tool, with no limit item."""
     mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
-        ["run_calculator", "run_calculator", "web_search", "web_search"]
+        ["run_calculator", ["run_calculator", "web_search"]]
     )
 
     result = await _create_with_calc(
@@ -146,9 +145,9 @@ async def test_max_tool_calls_still_caps_all_tools_with_tool_limits(
     assert calc_server.invoke.await_count == 1
     assert web_search_tool.invoke_tool.await_count == 1
     calls = mock_inference_api.openai_chat_completion.call_args_list
-    assert len(calls) == 4
-    assert calls[3].args[0].tools is None
-    assert calls[3].args[0].messages[-1].content == _MAX_TOOL_CALLS_REACHED_PROMPT
+    assert len(calls) == 3
+    assert calls[2].args[0].tools is None
+    assert calls[2].args[0].messages[-1].content == _MAX_TOOL_CALLS_REACHED_PROMPT
     assert _limits_reached(result) == [("calc", 1)]
     assert _calls_made(result) == ["mcp_call", "web_search_call"]
 
@@ -158,17 +157,19 @@ async def test_searches_and_page_reads_have_their_own_limits(
 ):
     """A web_search call with a url counts as web_page; web_search stays offered until both are used up."""
     mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
-        ["web_search", "web_search", [_PAGE], [_FIND]]
+        ["web_search", ["web_search", _PAGE], [_FIND]]
     )
 
     result = await _create_with_calc(openai_responses_impl, metadata={"avey_tool_limits": "web_page=2,web_search=1"})
 
     assert web_search_tool.invoke_tool.await_count == 3
     calls = mock_inference_api.openai_chat_completion.call_args_list
-    assert len(calls) == 5
-    for call in calls[:4]:
+    assert len(calls) == 4
+    for call in calls[:3]:
         assert sorted(_offered_tool_names(call)) == ["run_calculator", "web_search"]
-    assert _offered_tool_names(calls[4]) == ["run_calculator"]
+    assert _offered_tool_names(calls[3]) == ["run_calculator"]
+    for call in calls[1:3]:
+        assert call.args[0].messages[-1].content.startswith("Web searches are used up")
     assert "web_search call limit (1)" in _skipped(calls[2], "call_1_0")[0].content
     assert _limits_reached(result) == [("web_search", 1)]
     assert _calls_made(result) == ["web_search_call"] * 3
@@ -260,6 +261,8 @@ async def test_mcp_calls_count_toward_max_tool_calls(
             {"calc": 100, "file_search": 5, "medret": 100, "web_page": 5, "web_search": 5},
         ),
         (" calc = 3 ,bad,x=,=2,y=-1,z=1.5", {"calc": 3}),
+        ("web_search=3, calc=50", {"web_search": 3, "calc": 50}),
+        ("a=\u00b2,b=\uff12,c=2", {"c": 2}),
     ],
 )
 def test_parse_tool_limits(value, expected):
@@ -274,8 +277,11 @@ async def test_soft_fail_server_that_cannot_list_tools_is_dropped(
     calc_server.list.side_effect = ConnectionError("calc is down")
     mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls([])
 
-    created = await _create_with_calc(openai_responses_impl, stream=stream)
+    with patch("ogx.providers.inline.responses.builtin.responses.streaming._mcp_soft_fail_total") as soft_fails:
+        created = await _create_with_calc(openai_responses_impl, stream=stream)
     result, events = created if stream else (created, [])
+
+    soft_fails.add.assert_called_once_with(1, {"server_label": "calc", "reason": "error"})
 
     calls = mock_inference_api.openai_chat_completion.call_args_list
     assert len(calls) == 1
@@ -397,6 +403,50 @@ async def test_list_timeout_does_not_apply_to_other_mcp_servers(
     assert sorted(_offered_tool_names(calls[0])) == ["run_calculator", "web_search"]
     assert any(item.type == "mcp_list_tools" for item in result.output)
     assert result.status == "completed"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_model_repeating_a_used_up_tool_gets_one_answer_turn_without_tools(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server, stream
+):
+    """calc is still offered, so calling used-up web_search every turn would run to max_infer_iters without this."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(["web_search"] * 20)
+
+    created = await _create_with_calc(
+        openai_responses_impl, stream=stream, metadata={"avey_tool_limits": "web_page=0,web_search=1"}
+    )
+    result, events = created if stream else (created, [])
+
+    assert web_search_tool.invoke_tool.await_count == 1
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 3
+    assert _offered_tool_names(calls[1]) == ["run_calculator"]
+    assert calls[2].args[0].tools is None
+    assert calls[2].args[0].tool_choice is None
+    assert calls[2].args[0].messages[-1].content == _MAX_TOOL_CALLS_REACHED_PROMPT
+    assert result.status == "completed"
+    assert _limits_reached(result) == [("web_search", 1)]
+    if stream:
+        added = [
+            e
+            for e in events
+            if e.type == "response.output_item.added" and getattr(e.item, "type", None) == "tool_limit_reached"
+        ]
+        assert len(added) == 1
+
+
+async def test_page_nudge_when_only_page_reads_are_used_up(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server
+):
+    """With page reads used up and searches left, the model is told it may still search."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls([[_PAGE]])
+
+    await _create_with_calc(openai_responses_impl, metadata={"avey_tool_limits": "web_page=1,web_search=5"})
+
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 2
+    assert sorted(_offered_tool_names(calls[1])) == ["run_calculator", "web_search"]
+    assert calls[1].args[0].messages[-1].content.startswith("Opening pages is used up")
 
 
 async def test_tool_limit_item_without_tool_and_limit_is_accepted_as_input(

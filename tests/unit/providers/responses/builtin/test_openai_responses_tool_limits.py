@@ -18,6 +18,7 @@ from ogx.providers.inline.responses.builtin.responses.streaming import (
 )
 from ogx_api import OpenAIUserMessageParam
 from ogx_api.openai_responses import (
+    OpenAIResponseInputToolFunction,
     OpenAIResponseInputToolMCP,
     OpenAIResponseInputToolWebSearch,
     OpenAIResponseToolLimitReached,
@@ -453,6 +454,36 @@ async def test_server_call_on_the_answer_turn_is_not_run(
     assert len(mock_inference_api.openai_chat_completion.call_args_list) == 3
     assert calc_server.invoke.await_count == 0
     assert _calls_made(result) == ["web_search_call"]
+    assert result.status == "completed"
+
+
+async def test_answer_turn_keeps_client_function_tools(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server
+):
+    """Past max_tool_calls the answer turn still offers the caller's function, and a call to it is returned."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
+        ["web_search", "web_search", "get_weather"]
+    )
+
+    result = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input="Test input",
+            model="gpt-4o",
+            tools=[
+                OpenAIResponseInputToolWebSearch(type="web_search"),
+                OpenAIResponseInputToolFunction(name="get_weather", parameters={"location": "string"}),
+            ],
+            max_tool_calls=1,
+        )
+    )
+
+    assert web_search_tool.invoke_tool.await_count == 1
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 3
+    assert _offered_tool_names(calls[2]) == ["get_weather"]
+    assert calls[2].args[0].tool_choice == "auto"
+    assert "You may still call: get_weather" in calls[2].args[0].messages[-1].content
+    assert [item.name for item in result.output if item.type == "function_call"] == ["get_weather"]
     assert result.status == "completed"
 
 

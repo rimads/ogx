@@ -830,6 +830,7 @@ class StreamingResponseOrchestrator:
                         for tool in self.ctx.chat_tools
                         if tool.get("function", {}).get("name") in allowed_tool_names
                     ]
+                base_tools = effective_tools
                 # Past max_tool_calls a server-side call is only skipped, so stop offering
                 # those tools; otherwise the model can keep asking and never answer.
                 # One citation instruction per call, after the last list of numbers; never kept in history.
@@ -875,8 +876,19 @@ class StreamingResponseOrchestrator:
                     if web_nudge:
                         request_messages = [*request_messages, OpenAIUserMessageParam(content=web_nudge)]
                 if force_answer:
-                    effective_tools, chat_tool_choice, remaining, tools_dropped = None, None, [], True
-                    reached_prompt, retry_prompt = _MAX_TOOL_CALLS_REACHED_PROMPT, _MAX_TOOL_CALLS_RETRY_PROMPT
+                    # Only server-side tools go; the caller's function tools stay offered.
+                    function_names = self._function_tool_names()
+                    offered_names = [tool.get("function", {}).get("name") for tool in base_tools or []]
+                    effective_tools = [
+                        tool for tool in base_tools or [] if tool.get("function", {}).get("name") in function_names
+                    ] or None
+                    remaining = [tool.get("function", {}).get("name") for tool in effective_tools or []]
+                    chat_tool_choice, tools_dropped = ("auto" if effective_tools else None), True
+                    reached_prompt, retry_prompt = (
+                        _max_tool_calls_prompts([n for n in offered_names if n not in remaining], remaining)
+                        if remaining
+                        else (_MAX_TOOL_CALLS_REACHED_PROMPT, _MAX_TOOL_CALLS_RETRY_PROMPT)
+                    )
                     request_messages = [*cited_messages, OpenAIUserMessageParam(content=reached_prompt)]
 
                 logprobs = (

@@ -439,6 +439,22 @@ class OpenAIResponseOutputMessageReasoningItem(BaseModel):
     )
 
 
+@json_schema_type
+class OpenAIResponseToolLimitReached(BaseModel):
+    """A tool reached its per-response call limit; later calls to it were skipped, not run.
+
+    :param id: Unique identifier for this item
+    :param type: Item type identifier, always "tool_limit_reached"
+    :param tool: The limited tool: web_search, web_page, file_search, or an MCP server_label
+    :param limit: The tool's call limit for this response
+    """
+
+    id: str
+    type: Literal["tool_limit_reached"] = "tool_limit_reached"
+    tool: str
+    limit: int
+
+
 OpenAIResponseOutput = Annotated[
     OpenAIResponseMessage
     | OpenAIResponseOutputMessageWebSearchToolCall
@@ -447,7 +463,8 @@ OpenAIResponseOutput = Annotated[
     | OpenAIResponseOutputMessageMCPCall
     | OpenAIResponseOutputMessageMCPListTools
     | OpenAIResponseMCPApprovalRequest
-    | OpenAIResponseOutputMessageReasoningItem,
+    | OpenAIResponseOutputMessageReasoningItem
+    | OpenAIResponseToolLimitReached,
     Field(discriminator="type"),
 ]
 register_schema(OpenAIResponseOutput, name="OpenAIResponseOutput")

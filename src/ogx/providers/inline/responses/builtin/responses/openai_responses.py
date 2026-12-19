@@ -95,7 +95,7 @@ from ogx_api.inference import OpenAIChatCompletionRequestWithExtraBody, ServiceT
 
 from .citations import CitationRegistry
 from .memory import resolve_memory_context, resolve_memory_owner_id, write_conversation_memory
-from .streaming import StreamingResponseOrchestrator
+from .streaming import StreamingResponseOrchestrator, without_tool_limits
 from .tool_executor import ToolExecutor, show_replayed_web_calls
 from .types import ChatCompletionContext, ToolContext
 from .utils import (
@@ -149,8 +149,8 @@ class OpenAIResponsesImpl:
         memory_config: MemoryConfig | None = None,
         citations_config: CitationsConfig | None = None,
         trusted_mcp_url_prefixes: list[str] | None = None,
-        uncapped_mcp_labels: list[str] | None = None,
-        uncapped_mcp_list_timeout_seconds: float = 5.0,
+        soft_fail_mcp_labels: list[str] | None = None,
+        soft_fail_mcp_list_timeout_seconds: float = 5.0,
     ):
         self.inference_api = inference_api
         self.tool_groups_api = tool_groups_api
@@ -168,8 +168,8 @@ class OpenAIResponsesImpl:
             vector_stores_config=vector_stores_config,
             trusted_mcp_url_prefixes=trusted_mcp_url_prefixes,
         )
-        self.uncapped_mcp_labels = uncapped_mcp_labels or []
-        self.uncapped_mcp_list_timeout_seconds = uncapped_mcp_list_timeout_seconds
+        self.soft_fail_mcp_labels = soft_fail_mcp_labels or []
+        self.soft_fail_mcp_list_timeout_seconds = soft_fail_mcp_list_timeout_seconds
         self.prompts_api = prompts_api
         self.files_api = files_api
         self.connectors_api = connectors_api
@@ -1132,7 +1132,7 @@ class OpenAIResponsesImpl:
             reasoning=request.reasoning,
             prompt_cache_key=request.prompt_cache_key,
             top_logprobs=request.top_logprobs,
-            metadata=request.metadata,
+            metadata=without_tool_limits(request.metadata),
             safety_identifier=request.safety_identifier,
             store=request.store if request.store is not None else True,
         )
@@ -1453,8 +1453,8 @@ class OpenAIResponsesImpl:
                 enable_guardrails=bool(request.guardrails),
                 instructions=request.instructions,
                 max_tool_calls=request.max_tool_calls,
-                uncapped_mcp_labels=self.uncapped_mcp_labels,
-                uncapped_mcp_list_timeout_seconds=self.uncapped_mcp_list_timeout_seconds,
+                soft_fail_mcp_labels=self.soft_fail_mcp_labels,
+                soft_fail_mcp_list_timeout_seconds=self.soft_fail_mcp_list_timeout_seconds,
                 reasoning=request.reasoning,
                 max_output_tokens=request.max_output_tokens,
                 service_tier=request.service_tier,

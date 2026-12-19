@@ -764,14 +764,11 @@ class StreamingResponseOrchestrator:
         for _ in range(self.max_infer_iters):
             ic = _InferenceResult()
             try:
-                async for event in self._run_inference_loop(
-                    messages,
-                    output_messages,
-                    chat_tool_choice,
-                    allowed_tool_names,
-                    ic,
-                ):
-                    yield event
+                async with aclosing(
+                    self._run_inference_loop(messages, output_messages, chat_tool_choice, allowed_tool_names, ic)
+                ) as loop_events:
+                    async for event in loop_events:
+                        yield event
                 inference_succeeded = True
             except ModelNotFoundError:
                 raise
@@ -850,7 +847,7 @@ class StreamingResponseOrchestrator:
         chat_tool_choice: str | dict[str, Any] | None,
         allowed_tool_names: set[str] | None,
         ic: _InferenceResult,
-    ) -> AsyncIterator[OpenAIResponseObjectStream]:
+    ) -> AsyncGenerator[OpenAIResponseObjectStream, None]:
         """Run the streaming inference while-True loop, yielding events as we go.
 
         Populates ``ic`` with the final result for inspection by the caller.
@@ -1125,14 +1122,18 @@ class StreamingResponseOrchestrator:
                         )
                 # Execute tool calls and coordinate results
                 executed_before = self.accumulated_builtin_tool_calls
-                async for stream_event in self._coordinate_tool_execution(
-                    function_tool_calls,
-                    non_function_tool_calls,
-                    completion_result_data,
-                    output_messages,
-                    next_turn_messages,
-                ):
-                    yield stream_event
+                # Closed here, not by the finalizer later, so a round's web calls stop before aclose() returns.
+                async with aclosing(
+                    self._coordinate_tool_execution(
+                        function_tool_calls,
+                        non_function_tool_calls,
+                        completion_result_data,
+                        output_messages,
+                        next_turn_messages,
+                    )
+                ) as round_events:
+                    async for stream_event in round_events:
+                        yield stream_event
                 messages = next_turn_messages
                 if force_answer:
                     break

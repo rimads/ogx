@@ -491,7 +491,8 @@ def created_tasks(monkeypatch):
 
     def recording_create_task(coro, **kwargs):
         task = create_task(coro, **kwargs)
-        tasks.append(task)
+        if coro.__qualname__.endswith("._run_web_call"):
+            tasks.append(task)
         return task
 
     monkeypatch.setattr(streaming.asyncio, "create_task", recording_create_task)
@@ -511,14 +512,13 @@ async def test_closing_the_stream_cancels_the_round(
     await _read_until_searching(stream)
     await asyncio.sleep(0.01)
     await stream.aclose()
-    await asyncio.sleep(0.1)
 
-    assert created_tasks
+    assert len(created_tasks) == 6
     assert all(task.done() for task in created_tasks)
     assert (web.started, web.cancelled) == (3, 3)
 
 
-async def test_cancelling_the_consumer_cancels_the_round(
+async def test_cancelling_the_consumer_mid_call_cancels_the_round(
     openai_responses_impl, mock_inference_api, mock_tool_runtime_api, web_search_tool, created_tasks
 ):
     stream, web = await _start_stream(openai_responses_impl, mock_inference_api, mock_tool_runtime_api, 6, hold=5)
@@ -533,23 +533,57 @@ async def test_cancelling_the_consumer_cancels_the_round(
     consumer.cancel()
     with pytest.raises(asyncio.CancelledError):
         await consumer
-    await asyncio.sleep(0.1)
 
+    assert len(created_tasks) == 6
     assert all(task.done() for task in created_tasks)
     assert (web.started, web.cancelled) == (3, 3)
 
 
-async def test_abandoned_stream_leaves_nothing_running(
+async def test_cancelling_a_consumer_paused_between_events_cancels_the_round(
     openai_responses_impl, mock_inference_api, mock_tool_runtime_api, web_search_tool, created_tasks
 ):
+    """The stream is paused at a yield, so only the consumer's close reaches it."""
+    stream, web = await _start_stream(openai_responses_impl, mock_inference_api, mock_tool_runtime_api, 6, hold=5)
+    paused = asyncio.Event()
+
+    async def consume():
+        try:
+            async for event in stream:
+                if event.type == "response.web_search_call.searching":
+                    paused.set()
+                    await asyncio.sleep(10)
+        finally:
+            await stream.aclose()
+
+    consumer = asyncio.create_task(consume())
+    await paused.wait()
+    while web.started < 3:
+        await asyncio.sleep(0.01)
+    consumer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await consumer
+
+    assert len(created_tasks) == 6
+    assert all(task.done() for task in created_tasks)
+    assert (web.started, web.cancelled) == (3, 3)
+
+
+async def test_abandoned_stream_finishes_its_calls_and_closes_cleanly(
+    openai_responses_impl, mock_inference_api, mock_tool_runtime_api, web_search_tool, created_tasks
+):
+    """A consumer that stops reading lets the round's calls finish; closing it later leaves nothing behind."""
     stream, web = await _start_stream(openai_responses_impl, mock_inference_api, mock_tool_runtime_api, 4, hold=0.02)
     await _read_until_searching(stream)
     await asyncio.sleep(0.1)
 
-    assert created_tasks
-    assert all(task.done() for task in created_tasks)
-    assert web.finished == 4
+    assert len(created_tasks) == 4
+    assert all(task.done() and not task.cancelled() for task in created_tasks)
+    assert (web.finished, web.cancelled) == (4, 0)
+
     await stream.aclose()
+
+    assert all(task.done() for task in created_tasks)
+    assert web.started == 4
 
 
 async def test_concurrent_responses_keep_their_own_context(

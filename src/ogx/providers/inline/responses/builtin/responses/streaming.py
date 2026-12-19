@@ -7,13 +7,15 @@
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from typing import Any
 
 from openai import APIStatusError
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.shared_params import FunctionDefinition
 from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 
 from ogx.log import get_logger
 from ogx.providers.utils.common.url_validation import matches_trusted_url_prefix
@@ -507,7 +509,9 @@ class StreamingResponseOrchestrator:
         self.capped_answer_retried = False
         # Counted for the per-response metrics and summary line.
         self.model_calls = 0
-        self.tool_calls_executed = 0
+        self.tool_calls_attempted = 0
+        # The caller names the model; it becomes a metric value only once a call to it succeeded.
+        self.metric_model = "unknown"
         self.turn_limit_reached = False
         self.last_finish_reason: str | None = None
 
@@ -599,21 +603,22 @@ class StreamingResponseOrchestrator:
             previous_response_id=self.previous_response_id,
         )
 
-    async def create_response(self) -> AsyncIterator[OpenAIResponseObjectStream]:
+    async def create_response(self) -> AsyncGenerator[OpenAIResponseObjectStream, None]:
         outcome = "error"
         incomplete_reason: str | None = None
         try:
-            async for event in self._create_response():
-                if isinstance(
-                    event,
-                    OpenAIResponseObjectStreamResponseCompleted
-                    | OpenAIResponseObjectStreamResponseIncomplete
-                    | OpenAIResponseObjectStreamResponseFailed,
-                ):
-                    outcome = event.response.status
-                    details = event.response.incomplete_details
-                    incomplete_reason = details.reason if details else None
-                yield event
+            async with aclosing(self._create_response()) as events:
+                async for event in events:
+                    if isinstance(
+                        event,
+                        OpenAIResponseObjectStreamResponseCompleted
+                        | OpenAIResponseObjectStreamResponseIncomplete
+                        | OpenAIResponseObjectStreamResponseFailed,
+                    ):
+                        outcome = event.response.status
+                        details = event.response.incomplete_details
+                        incomplete_reason = details.reason if details else None
+                    yield event
         except (GeneratorExit, asyncio.CancelledError):
             # The caller went away (e.g. client disconnect) before a terminal event.
             if outcome == "error":
@@ -627,11 +632,11 @@ class StreamingResponseOrchestrator:
 
         The line leaves out the model: ogx's log redaction treats it as the caller's choice.
         """
-        attributes = {"model": self.ctx.model, "outcome": outcome}
+        attributes = {"model": self.metric_model, "outcome": outcome}
         turns_per_response.record(self.model_calls, attributes)
-        tool_calls_per_response.record(self.tool_calls_executed, attributes)
+        tool_calls_per_response.record(self.tool_calls_attempted, attributes)
         if self.turn_limit_reached:
-            turn_limit_total.add(1, {"model": self.ctx.model})
+            turn_limit_total.add(1, {"model": self.metric_model})
         span_context = trace.get_current_span().get_span_context()
         usage = self.accumulated_usage
         summary_logger.info(
@@ -641,13 +646,13 @@ class StreamingResponseOrchestrator:
             incomplete_reason=incomplete_reason,
             finish_reason=self.last_finish_reason,
             turn_count=self.model_calls,
-            tool_call_count=self.tool_calls_executed,
+            tool_call_count=self.tool_calls_attempted,
             turn_limit_reached=self.turn_limit_reached,
             input_tokens=usage.input_tokens if usage else 0,
             output_tokens=usage.output_tokens if usage else 0,
         )
 
-    async def _create_response(self) -> AsyncIterator[OpenAIResponseObjectStream]:
+    async def _create_response(self) -> AsyncGenerator[OpenAIResponseObjectStream, None]:
         output_messages: list[OpenAIResponseOutput] = []
 
         # Emit response.created followed by response.in_progress to align with OpenAI streaming
@@ -1174,6 +1179,7 @@ class StreamingResponseOrchestrator:
                 completion_result = await self.inference_api.openai_chat_completion(params)
         else:
             completion_result = await self.inference_api.openai_chat_completion(params)
+        self.metric_model = self.ctx.model
         return completion_result
 
     async def _guard_capped_answer(
@@ -1296,6 +1302,10 @@ class StreamingResponseOrchestrator:
     def _is_uncapped_tool(self, name: str | None) -> bool:
         server = self.mcp_tool_to_server.get(name) if name else None
         return server is not None and self._is_uncapped_server(server)
+
+    def _metric_server_label(self, server: OpenAIResponseInputToolMCP) -> str:
+        # server_label is the caller's; only operator-configured labels become metric values.
+        return server.server_label if self._has_uncapped_label(server) else "other"
 
     def _has_uncapped_label(self, server: OpenAIResponseInputToolMCP) -> bool:
         # Enough to soft-fail a listing; dropping a server never grants a caller anything.
@@ -2159,7 +2169,7 @@ class StreamingResponseOrchestrator:
             # Execute tool call with streaming
             tool_call_log = None
             tool_response_message = None
-            self.tool_calls_executed += 1
+            self.tool_calls_attempted += 1
             async for result in self.tool_executor.execute_tool_call(
                 tool_call,
                 self.ctx,
@@ -2346,19 +2356,19 @@ class StreamingResponseOrchestrator:
 
             attributes = {
                 "server_label": mcp_tool.server_label,
-                "server_url": mcp_tool.server_url,
                 "mcp_list_tools_id": list_id,
             }
 
-            # TODO: follow semantic conventions for Open Telemetry tool spans
-            # https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/#execute-tool-span
             # Bound only servers with a listed label: they ride on every request, and a hung one would stall them all.
             # asyncio.timeout (not wait_for) keeps the MCP session's task groups in this task.
             list_timeout = self.uncapped_mcp_list_timeout_seconds if self._has_uncapped_label(mcp_tool) else None
             list_started = time.monotonic()
             list_outcome = "error"
-            try:
-                with tracer.start_as_current_span("list_mcp_tools", attributes=attributes):
+            # Exceptions are recorded by type only: their messages can carry the server's URL or reply.
+            with tracer.start_as_current_span(
+                "list_mcp_tools", attributes=attributes, record_exception=False, set_status_on_exception=False
+            ) as list_span:
+                try:
                     async with asyncio.timeout(list_timeout):
                         tool_defs = await list_mcp_tools(
                             endpoint=mcp_tool.server_url,
@@ -2367,14 +2377,17 @@ class StreamingResponseOrchestrator:
                             session_manager=session_manager,
                             endpoint_pins=endpoint_pins,
                         )
-                list_outcome = "ok"
-            except TimeoutError:
-                list_outcome = "timeout"
-                raise
-            finally:
-                mcp_list_tools_duration.record(
-                    time.monotonic() - list_started, {"server": mcp_tool.server_label, "outcome": list_outcome}
-                )
+                    list_outcome = "ok"
+                except Exception as e:
+                    list_outcome = "timeout" if isinstance(e, TimeoutError) else "error"
+                    list_span.set_attribute("error.type", type(e).__qualname__)
+                    list_span.set_status(Status(StatusCode.ERROR))
+                    raise
+                finally:
+                    mcp_list_tools_duration.record(
+                        time.monotonic() - list_started,
+                        {"server": self._metric_server_label(mcp_tool), "outcome": list_outcome},
+                    )
 
             # Create the MCP list tools message
             mcp_list_message = OpenAIResponseOutputMessageMCPListTools(

@@ -538,17 +538,18 @@ class ToolExecutor:
                 from ogx.providers.utils.tools.mcp import invoke_mcp_tool, validate_mcp_endpoint
 
                 mcp_tool = mcp_tool_to_server[function_name]
-                if not mcp_tool.server_url:
-                    raise ValueError(f"Failed to invoke MCP tool {function_name}: server_url is not set")
-                endpoint_pins = None
-                if mcp_tool.server_url not in self.trusted_mcp_endpoints and not matches_trusted_url_prefix(
-                    mcp_tool.server_url, self.trusted_mcp_url_prefixes
-                ):
-                    # Re-validate with a fresh resolution right before connecting,
-                    # and pin the connection to the validated address so a
-                    # DNS-rebinding swap cannot redirect it.
-                    endpoint_pins = validate_mcp_endpoint(mcp_tool.server_url)
+                # Opened before the endpoint checks, so a blocked call also shows as a failed span.
                 with _execute_tool_span(function_name, "extension", tool_call_id, mcp_tool.server_label) as span:
+                    if not mcp_tool.server_url:
+                        raise ValueError(f"Failed to invoke MCP tool {function_name}: server_url is not set")
+                    endpoint_pins = None
+                    if mcp_tool.server_url not in self.trusted_mcp_endpoints and not matches_trusted_url_prefix(
+                        mcp_tool.server_url, self.trusted_mcp_url_prefixes
+                    ):
+                        # Re-validate with a fresh resolution right before connecting,
+                        # and pin the connection to the validated address so a
+                        # DNS-rebinding swap cannot redirect it.
+                        endpoint_pins = validate_mcp_endpoint(mcp_tool.server_url)
                     # Pass session_manager for session reuse within request (fix for #4452)
                     result = await invoke_mcp_tool(
                         endpoint=mcp_tool.server_url,

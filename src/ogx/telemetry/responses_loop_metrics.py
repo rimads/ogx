@@ -6,7 +6,9 @@
 
 """Metrics of the Responses agent loop, under their own meter so a deployment can export only them.
 
-Attributes are limited to model, server label and outcome: never ids of a caller, prompts or tool data.
+Attributes are limited to model, server label and outcome. The model is set only after a call to it
+succeeded and the server label only when the operator configured it ("unknown" / "other" otherwise), so a
+caller cannot add values; never prompts, tool data or ids of a caller.
 """
 
 from opentelemetry import metrics
@@ -30,7 +32,7 @@ turns_per_response = meter.create_histogram(
 
 tool_calls_per_response = meter.create_histogram(
     name=RESPONSES_TOOL_CALLS,
-    description="Server-side tool calls executed for one response",
+    description="Server-side tool calls attempted for one response",
     unit="{call}",
     explicit_bucket_boundaries_advisory=[0, 1, 2, 3, 4, 5, 8, 10, 15, 20, 30],
 )

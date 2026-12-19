@@ -11,6 +11,7 @@ import time
 import uuid
 import zipfile
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -1483,55 +1484,61 @@ class OpenAIResponsesImpl:
             else:
                 input_items_for_storage = self._prepare_input_items_for_storage(all_input)
 
-            async for stream_chunk in orchestrator.create_response():
-                match stream_chunk.type:
-                    case "response.completed" | "response.incomplete":
-                        final_response = stream_chunk.response
-                    case "response.failed":
-                        failed_response = stream_chunk.response
-                    case "response.output_item.done":
-                        item = stream_chunk.item
-                        output_items.append(item)
-                    case _:
-                        pass  # Other event types
+            # Closed here, not by GC, so its cleanup and summary run before the MCP sessions close.
+            async with aclosing(orchestrator.create_response()) as stream:
+                async for stream_chunk in stream:
+                    match stream_chunk.type:
+                        case "response.completed" | "response.incomplete":
+                            final_response = stream_chunk.response
+                        case "response.failed":
+                            failed_response = stream_chunk.response
+                        case "response.output_item.done":
+                            item = stream_chunk.item
+                            output_items.append(item)
+                        case _:
+                            pass  # Other event types
 
-                # Incremental persistence: persist on significant state changes
-                # This enables clients to poll GET /v1/responses/{response_id} during streaming
-                if request.store:
-                    await self._persist_streaming_state(
-                        stream_chunk=stream_chunk,
-                        orchestrator=orchestrator,
-                        input_items=input_items_for_storage,
-                        output_items=output_items,
-                        incremental_input=incremental,
-                        is_background_response=bool(request.background),
-                    )
-
-                # Store and sync before yielding terminal events
-                # This ensures the storage/syncing happens even if the consumer breaks after receiving the event
-                if (
-                    stream_chunk.type in {"response.completed", "response.incomplete"}
-                    and final_response
-                    and failed_response is None
-                    and request.store
-                ):
-                    if request.conversation:
-                        messages_to_store = list(
-                            filter(lambda x: not isinstance(x, OpenAISystemMessageParam), orchestrator.final_messages)
-                        )
-                        await self._sync_response_to_conversation(request.conversation, request.input, output_items)
-                        await self.responses_store.store_conversation_messages(request.conversation, messages_to_store)
-                        self._schedule_memory_write(
-                            conversation_id=request.conversation,
-                            response_id=final_response.id,
-                            response_status=final_response.status,
-                            model=request.model,
-                            memory=request.memory,
-                            metadata=request.metadata,
-                            safety_identifier=request.safety_identifier,
+                    # Incremental persistence: persist on significant state changes
+                    # This enables clients to poll GET /v1/responses/{response_id} during streaming
+                    if request.store:
+                        await self._persist_streaming_state(
+                            stream_chunk=stream_chunk,
+                            orchestrator=orchestrator,
+                            input_items=input_items_for_storage,
+                            output_items=output_items,
+                            incremental_input=incremental,
+                            is_background_response=bool(request.background),
                         )
 
-                yield stream_chunk
+                    # Store and sync before yielding terminal events
+                    # This ensures the storage/syncing happens even if the consumer breaks after receiving the event
+                    if (
+                        stream_chunk.type in {"response.completed", "response.incomplete"}
+                        and final_response
+                        and failed_response is None
+                        and request.store
+                    ):
+                        if request.conversation:
+                            messages_to_store = list(
+                                filter(
+                                    lambda x: not isinstance(x, OpenAISystemMessageParam), orchestrator.final_messages
+                                )
+                            )
+                            await self._sync_response_to_conversation(request.conversation, request.input, output_items)
+                            await self.responses_store.store_conversation_messages(
+                                request.conversation, messages_to_store
+                            )
+                            self._schedule_memory_write(
+                                conversation_id=request.conversation,
+                                response_id=final_response.id,
+                                response_status=final_response.status,
+                                model=request.model,
+                                memory=request.memory,
+                                metadata=request.metadata,
+                                safety_identifier=request.safety_identifier,
+                            )
+
+                    yield stream_chunk
 
     async def delete_openai_response(self, response_id: str) -> OpenAIDeleteResponseObject:
         return await self.responses_store.delete_response_object(response_id)

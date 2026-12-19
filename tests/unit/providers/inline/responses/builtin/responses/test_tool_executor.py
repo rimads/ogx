@@ -508,3 +508,23 @@ class TestExecuteToolSpan:
         assert span.status.status_code == StatusCode.ERROR
         assert span.attributes["error.type"] == "RuntimeError"
         assert not span.events
+
+    async def test_blocked_endpoint_gets_a_failed_span(self, tool_executor, monkeypatch, spans):
+        from opentelemetry.trace import StatusCode
+
+        invoke = AsyncMock()
+        monkeypatch.setattr("ogx.providers.utils.tools.mcp.invoke_mcp_tool", invoke)
+        mcp_tool = OpenAIResponseInputToolMCP(server_label="calc", server_url="http://127.0.0.1:5199/sse")
+        error_exc, _ = await tool_executor._execute_tool(
+            function_name="run_calculator",
+            tool_kwargs={"expression": self._ARGUMENT},
+            ctx=None,
+            mcp_tool_to_server={"run_calculator": mcp_tool},
+            tool_call_id="call_7",
+        )
+
+        assert isinstance(error_exc, ValueError)
+        invoke.assert_not_called()
+        span = self._only_span(spans)
+        assert span.status.status_code == StatusCode.ERROR
+        assert span.attributes["error.type"] == "ValueError"

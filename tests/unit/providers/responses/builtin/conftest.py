@@ -4,7 +4,8 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -15,7 +16,7 @@ from ogx.providers.utils.responses.responses_store import (
     ResponsesStore,
 )
 from ogx_api import Connectors
-from ogx_api.tools import ToolDef, ToolGroups, ToolInvocationResult, ToolRuntime
+from ogx_api.tools import ListToolDefsResponse, ToolDef, ToolGroups, ToolInvocationResult, ToolRuntime
 
 
 @pytest.fixture
@@ -108,3 +109,18 @@ def web_search_tool(openai_responses_impl, mock_tool_runtime_api):
     )
     mock_tool_runtime_api.invoke_tool.return_value = ToolInvocationResult(content="Search results")
     return mock_tool_runtime_api
+
+
+@pytest.fixture
+def calc_server(openai_responses_impl, web_search_tool):
+    """A calc MCP server under a trusted prefix and listed as uncapped, next to the tool runtime web_search."""
+    openai_responses_impl.uncapped_mcp_labels = ["calc"]
+    openai_responses_impl.tool_executor.trusted_mcp_url_prefixes = ["http://calc.example.com/mcp/"]
+    list_patch = patch("ogx.providers.inline.responses.builtin.responses.streaming.list_mcp_tools")
+    invoke_patch = patch("ogx.providers.utils.tools.mcp.invoke_mcp_tool", new_callable=AsyncMock)
+    with list_patch as mock_list, invoke_patch as mock_invoke:
+        mock_list.return_value = ListToolDefsResponse(
+            data=[ToolDef(name="run_calculator", description="Run a calculator", input_schema={})]
+        )
+        mock_invoke.return_value = ToolInvocationResult(content="42")
+        yield SimpleNamespace(list=mock_list, invoke=mock_invoke)

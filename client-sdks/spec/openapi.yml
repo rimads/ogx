@@ -13878,16 +13878,16 @@ components:
           enum:
           - tool_limit_reached
         tool:
-          type: string
-          title: Tool
+          anyOf:
+          - type: string
+          - type: 'null'
         limit:
-          type: integer
-          title: Limit
+          anyOf:
+          - type: integer
+          - type: 'null'
       type: object
       required:
       - id
-      - tool
-      - limit
       title: OpenAIResponseToolLimitReached
       description: A tool reached its per-response call limit; later calls to it were skipped, not run.
     OpenAIResponseUsageInputTokensDetails:

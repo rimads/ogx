@@ -451,8 +451,9 @@ class OpenAIResponseToolLimitReached(BaseModel):
 
     id: str
     type: Literal["tool_limit_reached"] = "tool_limit_reached"
-    tool: str
-    limit: int
+    # Optional so the item still validates when sent back as input by a proxy that dropped them.
+    tool: str | None = None
+    limit: int | None = None
 
 
 OpenAIResponseOutput = Annotated[

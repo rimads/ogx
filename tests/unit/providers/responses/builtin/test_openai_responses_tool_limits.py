@@ -17,7 +17,11 @@ from ogx.providers.inline.responses.builtin.responses.streaming import (
     parse_tool_limits,
 )
 from ogx_api import OpenAIUserMessageParam
-from ogx_api.openai_responses import OpenAIResponseInputToolMCP, OpenAIResponseInputToolWebSearch
+from ogx_api.openai_responses import (
+    OpenAIResponseInputToolMCP,
+    OpenAIResponseInputToolWebSearch,
+    OpenAIResponseToolLimitReached,
+)
 from ogx_api.responses.models import CreateResponseRequest
 from ogx_api.tools import ListToolDefsResponse, ToolDef, ToolInvocationResult
 from tests.unit.providers.responses.builtin.test_openai_responses_agent import _offered_tool_names
@@ -393,3 +397,26 @@ async def test_list_timeout_does_not_apply_to_other_mcp_servers(
     assert sorted(_offered_tool_names(calls[0])) == ["run_calculator", "web_search"]
     assert any(item.type == "mcp_list_tools" for item in result.output)
     assert result.status == "completed"
+
+
+async def test_tool_limit_item_without_tool_and_limit_is_accepted_as_input(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server
+):
+    """A proxy may strip tool and limit; the item sent back as input must still validate."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls([])
+
+    result = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input=[
+                {"role": "user", "content": "Search"},
+                {"type": "tool_limit_reached", "id": "tlr_1"},
+                {"role": "user", "content": "Go on"},
+            ],
+            model="gpt-4o",
+        )
+    )
+
+    assert result.status == "completed"
+    assert _answer_text(result) == _ANSWER
+    item = OpenAIResponseToolLimitReached(id="tlr_2", tool="web_search", limit=5)
+    assert item.model_dump()["tool"] == "web_search"

@@ -7,10 +7,12 @@
 import asyncio
 import json
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from opentelemetry import trace
+from opentelemetry.trace import Span, Status, StatusCode
 
 from ogx.core.datatypes import VectorStoresConfig
 from ogx.log import get_logger
@@ -58,6 +60,60 @@ from .types import ChatCompletionContext, ToolExecutionResult
 
 logger = get_logger(name=__name__, category="agents::builtin")
 tracer = trace.get_tracer(__name__)
+
+
+@contextmanager
+def _execute_tool_span(
+    tool_name: str, tool_type: str, tool_call_id: str | None, server_label: str | None = None
+) -> Iterator[Span]:
+    """A GenAI execute_tool span. It never carries tool arguments or results, only their size."""
+    attributes = {
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.tool.name": tool_name,
+        "gen_ai.tool.type": tool_type,
+    }
+    if tool_call_id:
+        attributes["gen_ai.tool.call.id"] = tool_call_id
+    if server_label:
+        attributes["server_label"] = server_label
+    # Exceptions are recorded by type only: their messages can quote tool arguments or results.
+    with tracer.start_as_current_span(
+        f"execute_tool {tool_name}", attributes=attributes, record_exception=False, set_status_on_exception=False
+    ) as span:
+        try:
+            yield span
+        except Exception as e:
+            _set_tool_error(span, type(e).__qualname__)
+            raise
+
+
+def _record_tool_result(span: Span, result: Any) -> None:
+    span.set_attribute("ogx.tool.result_size_bytes", _result_size_bytes(result))
+    # MCP reports a failed tool inside a successful call (isError), which becomes error_code/error_message.
+    if result is not None and (
+        (getattr(result, "error_code", None) or 0) > 0 or getattr(result, "error_message", None)
+    ):
+        _set_tool_error(span, "tool_error")
+
+
+def _set_tool_error(span: Span, error_type: str) -> None:
+    span.set_attribute("error.type", error_type)
+    span.set_status(Status(StatusCode.ERROR))
+
+
+def _result_size_bytes(result: Any) -> int:
+    content = getattr(result, "content", None)
+    items = content if isinstance(content, list) else [content]
+    size = 0
+    for item in items:
+        if isinstance(item, str):
+            size += len(item.encode())
+        elif isinstance(item, TextContentItem):
+            size += len(item.text.encode())
+        elif isinstance(item, ImageContentItem):
+            size += len(getattr(item.image, "data", None) or "")
+    return size
+
 
 # Tool names whose results originate from content the model does not control
 # (arbitrary web pages, indexed documents) and must therefore be delimited as
@@ -232,7 +288,9 @@ class ToolExecutor:
             result: Any = None
         else:
             # Execute the actual tool call
-            error_exc, result = await self._execute_tool(function.name, tool_kwargs, ctx, mcp_tool_to_server)
+            error_exc, result = await self._execute_tool(
+                function.name, tool_kwargs, ctx, mcp_tool_to_server, tool_call_id=tool_call_id
+            )
 
         # Emit completion events for tool execution
         has_error = bool(
@@ -469,6 +527,7 @@ class ToolExecutor:
         tool_kwargs: dict,
         ctx: ChatCompletionContext,
         mcp_tool_to_server: dict[str, OpenAIResponseInputToolMCP] | None = None,
+        tool_call_id: str | None = None,
     ) -> tuple[Exception | None, Any]:
         """Execute the tool and return error exception and result."""
         error_exc = None
@@ -489,14 +548,7 @@ class ToolExecutor:
                     # and pin the connection to the validated address so a
                     # DNS-rebinding swap cannot redirect it.
                     endpoint_pins = validate_mcp_endpoint(mcp_tool.server_url)
-                attributes = {
-                    "server_label": mcp_tool.server_label,
-                    "server_url": mcp_tool.server_url,
-                    "tool_name": function_name,
-                }
-                # TODO: follow semantic conventions for Open Telemetry tool spans
-                # https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/#execute-tool-span
-                with tracer.start_as_current_span("invoke_mcp_tool", attributes=attributes):
+                with _execute_tool_span(function_name, "extension", tool_call_id, mcp_tool.server_label) as span:
                     # Pass session_manager for session reuse within request (fix for #4452)
                     result = await invoke_mcp_tool(
                         endpoint=mcp_tool.server_url,
@@ -507,6 +559,7 @@ class ToolExecutor:
                         session_manager=self.mcp_session_manager,
                         endpoint_pins=endpoint_pins,
                     )
+                    _record_tool_result(span, result)
             elif function_name == "file_search":
                 response_file_search_tool = (
                     next(
@@ -520,12 +573,13 @@ class ToolExecutor:
                     # Use vector_stores.search API instead of file_search tool
                     # to support filters and ranking_options
                     query = tool_kwargs.get("query", "")
-                    with tracer.start_as_current_span(function_name):
+                    with _execute_tool_span(function_name, "datastore", tool_call_id) as span:
                         result = await self._execute_file_search_via_vector_store(
                             query=query,
                             response_file_search_tool=response_file_search_tool,
                             citations=ctx.citations,
                         )
+                        _record_tool_result(span, result)
             elif function_name == "web_search":
                 if ctx.response_tools:
                     response_web_search_tool = next(
@@ -542,27 +596,19 @@ class ToolExecutor:
                         if response_web_search_tool.search_context_size:
                             tool_kwargs["search_context_size"] = response_web_search_tool.search_context_size
 
-                attributes = {
-                    "tool_name": function_name,
-                }
-                # TODO: follow semantic conventions for Open Telemetry tool spans
-                # https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/#execute-tool-span
-                with tracer.start_as_current_span("invoke_tool", attributes=attributes):
+                with _execute_tool_span(function_name, "extension", tool_call_id) as span:
                     result = await self.tool_runtime_api.invoke_tool(
                         tool_name=function_name,
                         kwargs=tool_kwargs,
                     )
+                    _record_tool_result(span, result)
             else:
-                attributes = {
-                    "tool_name": function_name,
-                }
-                # TODO: follow semantic conventions for Open Telemetry tool spans
-                # https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/#execute-tool-span
-                with tracer.start_as_current_span("invoke_tool", attributes=attributes):
+                with _execute_tool_span(function_name, "extension", tool_call_id) as span:
                     result = await self.tool_runtime_api.invoke_tool(
                         tool_name=function_name,
                         kwargs=tool_kwargs,
                     )
+                    _record_tool_result(span, result)
         except InvalidParameterError:
             # A rejected client parameter is not a tool failure to report inside a successful
             # response: propagate it so the Responses layer turns it into a 400.

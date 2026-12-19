@@ -27,9 +27,7 @@ from ogx.providers.inline.responses.builtin.responses.citations import (
 from ogx.providers.inline.responses.builtin.responses.memory import resolve_memory_owner_id
 from ogx.providers.utils.responses.responses_store import _OpenAIResponseObjectWithInputAndMessages
 from ogx_api import ConversationItemList
-from ogx_api.inference import (
-    OpenAIUserMessageParam,
-)
+from ogx_api.inference import OpenAIUserMessageParam
 from ogx_api.openai_responses import (
     OpenAIResponseAnnotationCitation,
     OpenAIResponseInputToolFileSearch,
@@ -157,6 +155,10 @@ def test_bracketed_numbers_that_are_not_citations(text):
         # A colon that ends the line introduces a list the source supports.
         ("Conditions include [1]:\n- heart disease", [PY]),
         ("Conditions include [1, 2]:\r\n- heart disease", [PY, DOCS]),
+        # Known ambiguity: a label or heading that ends its line reads as a citation.
+        ("- [1]:\n- a", [PY]),
+        ("## Results [1]:\n", [PY]),
+        ("Pick option [2]:\nblue", [DOCS]),
         # Known ambiguity: an interval that ends a sentence reads as a citation.
         ("x is in the interval [1, 2].", [PY, DOCS]),
         # Known ambiguity: a value that ends a sentence after a word reads as a citation.

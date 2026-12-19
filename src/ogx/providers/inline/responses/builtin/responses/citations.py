@@ -43,7 +43,7 @@ CITATION_INSTRUCTION = (
     "number per bracket, [3] or [3][7], never [3, 7] or [3-7]. Do not put a marker at the start of a line, "
     "after a heading or right after a colon. Use only numbers that were listed. Write the marker with these "
     "exact characters in every language, including Arabic: [3], not [٣] and not [مصدر 3]. For example: "
-    "'يُنصح بمراقبة البوتاسيوم [2].' Never write a source's name, link or URL in place of its number, and do not "
+    "'تقع المدينة على ساحل البحر [2].' Never write a source's name, link or URL in place of its number, and do not "
     "add a list of sources: each number becomes a link for the reader."
 )
 

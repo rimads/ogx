@@ -105,22 +105,32 @@ _HOLD = re.compile(
 # Links the model writes itself, checked when web citations are on: [text](url) or ![alt](url), alone or in
 # parentheses, an autolink <url>, or a bare URL. Each part has a fixed bound and repeats possessively, so a run of
 # link starts costs linear time. A URL stops at a character that can start another token, so no hold splits one.
+# The space before a link is part of it, so a link that leaves no text takes its space too.
 _LINK_TEXT = r"[^\[\]`\n]{0,300}+"
 # A link destination may hold one pair of parentheses, as in a Wikipedia URL.
 _DEST = r"[^\s()\[\]]{0,2048}+(?:\([^\s()\[\]]{0,256}+\)[^\s()\[\]]{0,256}+)?"
 _DEST_START = r"[^\s()\[\]]{0,2048}+(?:\([^\s()\[\]]{0,256}+(?:\)[^\s()\[\]]{0,256}+)?)?"
-_BARE_URL = r"(?i:https?)://[^\s()<>\[\]`!]{0,2048}+"
+_URL_CHAR = r"[^\s()<>\[\]`!]"
+# A bare URL may end in one pair of parentheses. Text after them would let a URL inside it start a hold.
+_URL_REST = rf"{_URL_CHAR}{{0,2048}}+(?:\({_URL_CHAR}{{0,256}}+\))?"
+_BARE_URL = rf"(?i:https?)://{_URL_REST}"
+_BARE_URL_START = rf"{_URL_CHAR}{{0,2048}}+(?:\({_URL_CHAR}{{0,256}}+\)?)?"
+# Any scheme or none ("//host"), so a javascript:, data: or mailto: autolink is removed like an unlisted page.
+_AUTOLINK = rf"(?:[A-Za-z][A-Za-z0-9+.-]{{1,31}}:|//){_URL_REST}"
 _MODEL_LINK = (
-    rf"(?P<lparen>\()?(?P<bang>!)?\[(?P<link_text>{_LINK_TEXT})\]\((?P<dest>{_DEST})\)(?(lparen)\))"
-    rf"|<(?P<auto>{_BARE_URL})>|(?P<bare>{_BARE_URL})"
+    rf"(?P<space> )?(?P<lparen>\()?(?:(?P<bang>!)?\[(?P<link_text>{_LINK_TEXT}|\[{_NUMBER}\])\]\((?P<dest>{_DEST})\)"
+    rf"|<(?P<auto>{_AUTOLINK})>|(?P<bare>{_BARE_URL}))(?(lparen)\))"
 )
 _TOKEN_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_FILE}|{_MODEL_LINK}|\[(?P<numbers>{_NUMBERS})\]")
 _HOLD_LINKS = re.compile(
-    rf"{_HOLD.pattern}| ?\(?!?(?:\[{_LINK_TEXT}(?:\](?:\({_DEST_START}\)?)?)?)?\Z"
-    r"|<?(?i:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^\s()<>\[\]`!]{0,2048}+)?)?)?)?)?)?)?)\Z"
+    rf"{_HOLD.pattern}| ?\(?!?(?:\[(?:{_LINK_TEXT}|\[(?:{_NUMBER}\]?)?)(?:\](?:\({_DEST_START}\)?)?)?)?\Z"
+    rf"| ?\(?(?i:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/{_BARE_URL_START})?)?)?)?)?)?)?)\Z"
+    rf"| ?\(?<(?:[A-Za-z][A-Za-z0-9+.-]{{0,31}}(?::{_BARE_URL_START}>?)?|/(?:/{_BARE_URL_START}>?)?)?\Z"
 )
 _BARE_URLS = re.compile(_BARE_URL)
 _HISTORY_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_MODEL_LINK}")
+# Link text that is only a number, likely a copied marker; the citation shows its source instead.
+_NUMBER_TEXT = re.compile(r"\[?[0-9]{1,4}\]?")
 # Trailing characters a bare URL leaves to the sentence, as GitHub's autolinks do.
 _URL_TRAILING = ".,:;!?*_~'\""
 
@@ -304,11 +314,12 @@ class CitationRegistry:
                 code = min(len(match["ticks"]), 3)
                 out.append(match[0])
                 continue
-            url, link_text, trailing = _link_parts(match)
-            if (source := self.cited_url(url)) is None:
-                out.extend(filter(None, [f"({link_text})" if link_text and match["lparen"] else link_text]))
+            source, link_text, trailing = _link_parts(match, self)
+            if source is None:
+                kept = f"({link_text})" if link_text and match["lparen"] else link_text
+                out.extend(filter(None, [match["space"] if kept else "", kept]))
             else:
-                out.extend(filter(None, [link_text if _shows_text(link_text, source) else ""]))
+                out.extend(filter(None, [match["space"], link_text if _shows_text(link_text, source) else ""]))
                 if number_end == len(out) - 1 and not out[-1].strip(" \t"):
                     out.pop()  # adjacent citations read as [1][2]
                 elif number_end != len(out) and out and not out[-1][-1].isspace():
@@ -339,6 +350,20 @@ class CitationRegistry:
     def cited_url(self, url: str) -> WebSource | None:
         """The listed source at url, as the tool returned it or as the target of a link that cites it."""
         return next((s for n, s in self.sources.items() if n in self.listed and url in (s.url, s.target)), None)
+
+    def cited_bare_url(self, url: str) -> tuple[WebSource | None, str]:
+        """The listed source a bare URL names, and the URL as it names it: url itself or url less some of its
+        trailing punctuation, longest first. Else None and url less all of that punctuation."""
+        shortest = len(url.rstrip(_URL_TRAILING))
+        named = [
+            (len(candidate), source)
+            for n, source in self.sources.items()
+            if n in self.listed
+            for candidate in (source.url, source.target)
+            if shortest <= len(candidate) <= len(url) and url.startswith(candidate)
+        ]
+        length, source = max(named, key=lambda named: named[0], default=(shortest, None))
+        return source, url[:length]
 
     def replay(self, items: Iterable[object], stored: bool) -> None:
         """Number the sources of earlier web_search_call items, and of searches a client replays as function_call
@@ -426,13 +451,15 @@ def map_text(content: str | list[Any], change: Callable[[str], str]) -> str | li
     ]
 
 
-def _link_parts(match: re.Match[str]) -> tuple[str, str, str]:
-    """A model-written link's URL, its text without URLs, and what a bare URL leaves to the sentence."""
-    url, trailing = match["dest"] or match["auto"] or match["bare"] or "", ""
-    if match["bare"]:
-        url = url.rstrip(_URL_TRAILING)
-        trailing = match["bare"][len(url) :]
-    return url, _BARE_URLS.sub("", match["link_text"] or "").strip(), trailing
+def _link_parts(match: re.Match[str], registry: CitationRegistry) -> tuple[WebSource | None, str, str]:
+    """A model-written link's listed source, its text without URLs, and what a bare URL leaves to the sentence."""
+    text = _BARE_URLS.sub("", match["link_text"] or "").strip()
+    text = "" if _NUMBER_TEXT.fullmatch(text) else text
+    if not match["bare"]:
+        return registry.cited_url(match["dest"] or match["auto"]), text, ""
+    source, url = registry.cited_bare_url(match["bare"])
+    # In parentheses the URL is all there is; punctuation before ")" is not the sentence's.
+    return source, text, "" if match["lparen"] else match["bare"][len(url) :]
 
 
 def _shows_text(text: str, source: WebSource) -> bool:
@@ -589,11 +616,13 @@ class CitationRewriter:
     def _model_link(self, match: re.Match[str]) -> None:
         """A link the model wrote becomes a citation if its URL is a listed source, else its text alone. Text
         that is only a URL or the source's domain is dropped."""
-        url, text, trailing = _link_parts(match)
-        source = self._sources.cited_url(url) if self._sources and self._links < _MAX_LINKS else None
-        if source is None:
-            self._emit(f"({text})" if text and match["lparen"] else text)
+        assert self._sources is not None  # links are only tokens when web citations are on
+        source, text, trailing = _link_parts(match, self._sources)
+        if source is None or self._links >= _MAX_LINKS:
+            kept = f"({text})" if text and match["lparen"] else text
+            self._emit(f"{match['space'] or ''}{kept}" if kept else "")
         else:
+            self._emit(match["space"] or "")
             if _shows_text(text, source):
                 self._emit(text)
             if self._out and not self._out[-1][-1].isspace():

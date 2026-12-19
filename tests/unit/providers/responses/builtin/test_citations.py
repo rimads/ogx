@@ -87,7 +87,7 @@ def _link(url: str, label: str) -> str:
         (["Gases trap heat <|fi", "le-ab", "c|>", "."], {"file-abc": "a.pdf"}, "Gases trap heat.", ["file-abc"]),
         (["It`s true <|file-abc|>."], {"file-abc": "a.pdf"}, "It`s true.", ["file-abc"]),
         (["Out [7] and [9][1]."], None, "Out [7] and [9][1].", []),
-        (["See [1](https://x.org) or [1] = 2."], None, "See 1 or [1] = 2.", []),
+        (["See [1](https://x.org) or [1] = 2."], None, "See or [1] = 2.", []),
         (["Guide [3]."], None, f"Guide {_link(AMP, 'example.com')}.", [AMP]),
     ],
 )
@@ -327,6 +327,8 @@ def test_any_chunking_gives_the_same_answer(seed):
     pieces += ["`", "```", "\n", " ", "  ", "x", "Fact", ".", "(", ")", "=", "[", "]", "<|fi", "le-", "1", "&"]
     pieces += [",", ";", "[1, 2]", "[3, 1]", "\t"]
     pieces += ["[a](", PY, AMP, "https://x.org/a", ")", "!", "<", ">", "](", "(b)"]
+    pieces += ["_", ":\n", "[[2]]", "[1](", "(https://x.org/a_(b))", "<ftp://x.org/>", "<//x.org>", "<mailto:a@x.org>"]
+    pieces += ["h", "http", "://", "//", ":", "<a", "javascript:", "a(1)", " (", "[["]
     files = {"file-abc": "a.pdf"}
     for _ in range(200):
         text = "".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 30)))

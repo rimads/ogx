@@ -34,8 +34,18 @@ from ogx_api import (
 
 Annotation = OpenAIResponseAnnotationCitation | OpenAIResponseAnnotationFileCitation
 
-# Kept short: it is sent on every inference call that has numbers to cite.
-CITATION_INSTRUCTION = "Cite a numbered source at the end of the sentence, like 'A fact [1].' Use only listed numbers."
+# Sent on every inference call that has numbers to cite. Each rule names a marker the rewriter leaves as text or a
+# form models used instead of [N].
+CITATION_INSTRUCTION = (
+    "Each source your searches and page reads return is listed with a number in square brackets, like [3]. "
+    "Cite each claim you take from a source with that source's number at the end of the sentence, bullet or "
+    "table cell it supports, before the full stop and with a space before it, like 'A fact [3].' Write one "
+    "number per bracket, [3] or [3][7], never [3, 7] or [3-7]. Do not put a marker at the start of a line, "
+    "after a heading or right after a colon. Use only numbers that were listed. Write the marker with these "
+    "exact characters in every language, including Arabic: [3], not [٣] and not [مصدر 3]. For example: "
+    "'يُنصح بمراقبة البوتاسيوم [2].' Never write a source's name, link or URL in place of its number, and do not "
+    "add a list of sources: each number becomes a link for the reader."
+)
 
 _MAX_URL_CHARS = 2048
 # Past this many links an answer keeps its markers as text, so a long URL cited many times stays cheap.

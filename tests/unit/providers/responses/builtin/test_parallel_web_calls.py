@@ -33,7 +33,7 @@ from ogx_api.openai_responses import (
     WebSearchActionOpenPage,
 )
 from ogx_api.responses.models import CreateResponseRequest
-from ogx_api.tools import ToolInvocationResult
+from ogx_api.tools import ListToolDefsResponse, ToolDef, ToolInvocationResult
 
 Orchestrator = streaming.StreamingResponseOrchestrator
 PARALLEL = Orchestrator._coordinate_tool_execution
@@ -254,21 +254,44 @@ def _tools(mcp=False, file_search=False):
     return tools
 
 
+async def _fake_file_search(self, query, **_):
+    await asyncio.sleep(0.02)
+    return ToolInvocationResult(content=f"file results for {query}")
+
+
 async def _run(
-    impl, inference, runtime, turns, coordinate, delays, metadata=None, max_tool_calls=None, mcp=False
+    impl,
+    inference,
+    runtime,
+    turns,
+    coordinate,
+    delays,
+    metadata=None,
+    max_tool_calls=None,
+    mcp=False,
+    file_search=False,
+    mcp_server=None,
+    mcp_web_search=False,
 ) -> dict:
     web = FakeWeb(delays)
     runtime.invoke_tool.side_effect = web.invoke
     inference.openai_chat_completion.reset_mock()
     inference.openai_chat_completion.side_effect = _scripted(turns)
+    if mcp_web_search:
+        mcp_server.list.return_value = ListToolDefsResponse(
+            data=[ToolDef(name=name, description=name, input_schema={}) for name in ("run_calculator", "web_search")]
+        )
     events, error = [], None
-    with patch.object(Orchestrator, "_coordinate_tool_execution", coordinate):
+    with (
+        patch.object(Orchestrator, "_coordinate_tool_execution", coordinate),
+        patch.object(tool_executor_module.ToolExecutor, "_execute_file_search_via_vector_store", _fake_file_search),
+    ):
         try:
             stream = await impl.create_openai_response(
                 CreateResponseRequest(
                     input="q",
                     model="gpt-4o",
-                    tools=_tools(mcp=mcp),
+                    tools=_tools(mcp=mcp, file_search=file_search),
                     stream=True,
                     metadata=metadata,
                     max_tool_calls=max_tool_calls,
@@ -316,6 +339,12 @@ SCENARIOS = {
         turns=[[_web("q0")], [_web("q1"), _web("q2")], [_web("q3")]], metadata={"avey_tool_limits": "web_search=1"}
     ),
     "call_missing_its_id": dict(turns=[[_web("q0"), ("web_search", '{"query":"q1"}', ""), _web("q2")]]),
+    "file_search_between_web_calls": dict(
+        turns=[[_web("q0"), ("file_search", '{"query":"doc"}'), _web("q1"), _web("q2")]], file_search=True
+    ),
+    "mcp_server_provides_web_search": dict(
+        turns=[[_web("q0"), ("run_calculator", "{}"), _web("q1"), _web("q2")]], mcp=True, mcp_web_search=True
+    ),
     "cap_across_rounds": dict(
         turns=[[_web("q0"), _web("q1")], [_web("q2"), _web("q3")], [_web("q4"), _web("q5")]], max_tool_calls=3
     ),
@@ -328,15 +357,17 @@ async def test_stream_and_model_turns_match_one_at_a_time(
 ):
     scenario = SCENARIOS[name]
     args = (openai_responses_impl, mock_inference_api, mock_tool_runtime_api)
-    expected = await _run(*args, coordinate=_sequential, delays=_REVERSE, **scenario)
-    actual = await _run(*args, coordinate=PARALLEL, delays=_REVERSE, **scenario)
+    expected = await _run(*args, coordinate=_sequential, delays=_REVERSE, mcp_server=calc_server, **scenario)
+    actual = await _run(*args, coordinate=PARALLEL, delays=_REVERSE, mcp_server=calc_server, **scenario)
 
     assert actual["error"] == expected["error"]
     assert actual["events"] == expected["events"]
     assert actual["turns"] == expected["turns"]
     assert actual["web"].max_running <= streaming._MAX_CONCURRENT_WEB_CALLS
     # These rounds leave at most one web call to run, so nothing overlaps.
-    if name not in ("limit_skip_mid_round", "all_skipped_then_answer"):
+    if name == "mcp_server_provides_web_search":
+        assert actual["web"].started == 0
+    elif name not in ("limit_skip_mid_round", "all_skipped_then_answer"):
         assert actual["web"].max_running > 1
 
 
@@ -671,3 +702,35 @@ async def test_mcp_and_file_search_never_overlap(
     assert web.max_running == 2
     added = [e.item.type for e in events if e.type == "response.output_item.added"]
     assert added == ["mcp_list_tools", "web_search_call", "mcp_call", "web_search_call", "file_search_call", "message"]
+
+
+async def test_web_search_from_an_mcp_server_runs_one_at_a_time(
+    openai_responses_impl, mock_inference_api, mock_tool_runtime_api, web_search_tool, calc_server
+):
+    state = {"running": 0, "max": 0, "calls": 0}
+
+    async def invoke(**_):
+        state["running"] += 1
+        state["calls"] += 1
+        state["max"] = max(state["max"], state["running"])
+        await asyncio.sleep(0.02)
+        state["running"] -= 1
+        return ToolInvocationResult(content="mcp result")
+
+    calc_server.invoke.side_effect = invoke
+    result = await _run(
+        openai_responses_impl,
+        mock_inference_api,
+        mock_tool_runtime_api,
+        turns=[[_web("q0"), _web("q1"), _web("q2")]],
+        coordinate=PARALLEL,
+        delays={},
+        mcp=True,
+        mcp_server=calc_server,
+        mcp_web_search=True,
+    )
+
+    assert result["web"].started == 0
+    assert (state["calls"], state["max"]) == (3, 1)
+    added = [e["item"]["type"] for e in result["events"] if e["type"] == "response.output_item.added"]
+    assert added == ["mcp_list_tools", "mcp_call", "mcp_call", "mcp_call", "message"]

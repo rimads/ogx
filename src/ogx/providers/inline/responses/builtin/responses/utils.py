@@ -57,6 +57,7 @@ from ogx_api import (
     OpenAIResponseOutputMessageWebSearchToolCall,
     OpenAIResponseReasoning,
     OpenAIResponseText,
+    OpenAIResponseToolLimitReached,
     OpenAISystemMessageParam,
     OpenAIToolMessageParam,
     OpenAIUserMessageParam,
@@ -385,7 +386,9 @@ async def convert_response_input_to_chat_messages(
                 pass
             elif isinstance(
                 input_item,
-                OpenAIResponseOutputMessageWebSearchToolCall | OpenAIResponseOutputMessageFileSearchToolCall,
+                OpenAIResponseOutputMessageWebSearchToolCall
+                | OpenAIResponseOutputMessageFileSearchToolCall
+                | OpenAIResponseToolLimitReached,
             ):
                 # these tool calls are tracked internally but not converted to chat messages
                 pass

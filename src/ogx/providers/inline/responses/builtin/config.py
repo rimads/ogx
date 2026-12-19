@@ -282,21 +282,18 @@ class BuiltinResponsesImplConfig(BaseModel):
         "Only list endpoints that callers cannot point elsewhere.",
     )
 
-    uncapped_mcp_labels: list[str] = Field(
+    soft_fail_mcp_labels: list[str] = Field(
         default_factory=list,
-        description="MCP server_label values whose tool calls do not count toward max_tool_calls and stay "
-        "offered after it is reached, e.g. ['${env.OGX_UNCAPPED_MCP_LABEL:=}']; an entry may be a "
-        "comma-separated list such as 'calc,medret', and unset or empty entries are dropped. The cap exemption "
-        "applies only to servers whose server_url is under a trusted_mcp_url_prefixes entry. "
-        "max_infer_iters bounds the turns, so these calls are bounded by max_infer_iters times the calls per turn. "
-        "A server with a listed label whose tools cannot be listed is dropped with a warning instead of failing "
-        "the response, whatever its server_url.",
+        description="MCP server_label values whose server, if its tools cannot be listed, is dropped with a "
+        "warning instead of failing the response, e.g. ['${env.OGX_SOFT_FAIL_MCP_LABEL:=}']; an entry may be a "
+        "comma-separated list such as 'calc,medret', and unset or empty entries are dropped. Their calls count "
+        "toward max_tool_calls like any other tool.",
     )
 
-    uncapped_mcp_list_timeout_seconds: float = Field(
+    soft_fail_mcp_list_timeout_seconds: float = Field(
         default=5.0,
         gt=0,
-        description="Timeout for listing the tools of an MCP server whose label is in uncapped_mcp_labels. On "
+        description="Timeout for listing the tools of an MCP server whose label is in soft_fail_mcp_labels. On "
         "timeout or error the server is left out and the response continues. Other MCP servers keep the client's "
         "own timeouts.",
     )
@@ -307,9 +304,9 @@ class BuiltinResponsesImplConfig(BaseModel):
         # An unset ${env.X:=} entry resolves to "" (or None with :+): that entry is off.
         return [entry for entry in v if entry] if isinstance(v, list) else v
 
-    @field_validator("uncapped_mcp_labels", mode="before")
+    @field_validator("soft_fail_mcp_labels", mode="before")
     @classmethod
-    def split_uncapped_labels(cls, v: Any) -> Any:
+    def split_soft_fail_labels(cls, v: Any) -> Any:
         # Each entry may be one label or a comma-separated list (e.g. "calc,medret"); empty parts are dropped.
         if not isinstance(v, list):
             return v

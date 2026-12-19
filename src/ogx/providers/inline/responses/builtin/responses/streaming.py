@@ -5,6 +5,7 @@
 # the root directory of this source tree.
 
 import asyncio
+import json
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -13,7 +14,7 @@ from typing import Any
 from openai import APIStatusError
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.shared_params import FunctionDefinition
-from opentelemetry import trace
+from opentelemetry import metrics, trace
 
 from ogx.log import get_logger
 from ogx.providers.utils.common.url_validation import matches_trusted_url_prefix
@@ -21,6 +22,7 @@ from ogx.providers.utils.inference.openai_compat import convert_tooldef_to_opena
 from ogx.providers.utils.inference.prompt_adapter import interleaved_content_as_str
 from ogx.providers.utils.inference.stream_utils import close_async_stream
 from ogx.providers.utils.tools.mcp import list_mcp_tools, validate_mcp_endpoint
+from ogx.telemetry.constants import RESPONSES_MCP_SOFT_FAIL_TOTAL
 from ogx_api import (
     AllowedToolsFilter,
     ApprovalFilter,
@@ -105,6 +107,7 @@ from ogx_api import (
     OpenAIResponsePrompt,
     OpenAIResponseReasoning,
     OpenAIResponseText,
+    OpenAIResponseToolLimitReached,
     OpenAIResponseUsage,
     OpenAIResponseUsageInputTokensDetails,
     OpenAIResponseUsageOutputTokensDetails,
@@ -142,6 +145,12 @@ from .utils import (
 
 logger = get_logger(name=__name__, category="agents::builtin")
 tracer = trace.get_tracer(__name__)
+
+_mcp_soft_fail_total = metrics.get_meter("ogx.responses", version="1.0.0").create_counter(
+    name=RESPONSES_MCP_SOFT_FAIL_TOTAL,
+    description="MCP tool listings that failed and were skipped for a soft-fail label",
+    unit="1",
+)
 
 
 class _InferenceResult:
@@ -252,6 +261,29 @@ class _ContextLengthRetryError(Exception):
 _SERVER_SIDE_BUILTIN_TOOL_NAMES = frozenset({"web_search", "file_search"})
 
 _MAX_HALLUCINATED_TOOL_RETRIES = 3
+
+# Request metadata with each tool's call limit for one response, as "name=n,name=n".
+TOOL_LIMITS_METADATA_KEY = "avey_tool_limits"
+
+
+def parse_tool_limits(value: str | None) -> dict[str, int]:
+    """Read "name=n,name=n" into {name: n}; a malformed part is ignored."""
+    limits: dict[str, int] = {}
+    for part in (value or "").split(","):
+        name, sep, number = part.partition("=")
+        number = number.strip()
+        # isdigit alone accepts digits like "²" that int() rejects.
+        if sep and name.strip() and number.isascii() and number.isdigit():
+            limits[name.strip()] = int(number)
+    return limits
+
+
+def without_tool_limits(metadata: dict[str, str] | None) -> dict[str, str] | None:
+    """Metadata as returned and stored: the gateway's tool limits are left out."""
+    if not metadata or TOOL_LIMITS_METADATA_KEY not in metadata:
+        return metadata
+    return {k: v for k, v in metadata.items() if k != TOOL_LIMITS_METADATA_KEY} or None
+
 
 _MAX_TOOL_CALLS_REACHED_PROMPT = (
     "The tool call limit for this response has been reached. Do not call any more tools. "
@@ -415,8 +447,8 @@ class StreamingResponseOrchestrator:
         previous_response_id: str | None = None,
         parallel_tool_calls: bool | None = None,
         max_tool_calls: int | None = None,
-        uncapped_mcp_labels: list[str] | None = None,
-        uncapped_mcp_list_timeout_seconds: float = 5.0,
+        soft_fail_mcp_labels: list[str] | None = None,
+        soft_fail_mcp_list_timeout_seconds: float = 5.0,
         reasoning: OpenAIResponseReasoning | None = None,
         max_output_tokens: int | None = None,
         service_tier: ServiceTier | None = None,
@@ -451,16 +483,20 @@ class StreamingResponseOrchestrator:
         self.parallel_tool_calls = parallel_tool_calls
         # Max number of total calls to built-in tools that can be processed in a response
         self.max_tool_calls = max_tool_calls
-        # MCP servers whose calls neither count toward nor are cut off by max_tool_calls
-        self.uncapped_mcp_labels = set(uncapped_mcp_labels or [])
-        self.uncapped_mcp_list_timeout_seconds = uncapped_mcp_list_timeout_seconds
+        # MCP servers left out, instead of failing the response, when their tools cannot be listed
+        self.soft_fail_mcp_labels = set(soft_fail_mcp_labels or [])
+        self.soft_fail_mcp_list_timeout_seconds = soft_fail_mcp_list_timeout_seconds
+        # Per-tool call limits from the request's metadata, kept out of the metadata it returns
+        self.tool_limits = parse_tool_limits((metadata or {}).get(TOOL_LIMITS_METADATA_KEY))
+        self.tool_calls_by_key: dict[str, int] = {}
+        self.tool_limits_reported: set[str] = set()
         self.reasoning = reasoning
         # An upper bound for the number of tokens that can be generated for a response
         self.max_output_tokens = max_output_tokens
         # Convert ServiceTier enum to string for internal storage
         # This allows us to update it with the actual tier returned by the provider
         self.service_tier = service_tier.value if service_tier is not None else None
-        self.metadata = metadata
+        self.metadata = without_tool_limits(metadata)
         self.safety_identifier = safety_identifier
         self.truncation = truncation
         self.top_logprobs = top_logprobs
@@ -752,6 +788,8 @@ class StreamingResponseOrchestrator:
         n_iter = 0
         n_hallucinated_retries = 0
         last_completion_result: ChatCompletionResult | None = None
+        # Set after a turn whose server-side calls were all skipped: the next turn gets no tools.
+        force_answer = False
 
         try:
             while True:
@@ -792,6 +830,7 @@ class StreamingResponseOrchestrator:
                         for tool in self.ctx.chat_tools
                         if tool.get("function", {}).get("name") in allowed_tool_names
                     ]
+                base_tools = effective_tools
                 # Past max_tool_calls a server-side call is only skipped, so stop offering
                 # those tools; otherwise the model can keep asking and never answer.
                 # One citation instruction per call, after the last list of numbers, and earlier answers' links as
@@ -804,32 +843,54 @@ class StreamingResponseOrchestrator:
                 request_messages = cited_messages
                 tools_dropped = False
                 reached_prompt, retry_prompt = _MAX_TOOL_CALLS_REACHED_PROMPT, _MAX_TOOL_CALLS_RETRY_PROMPT
-                if self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls:
+                over_cap = (
+                    self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls
+                )
+                remaining: list[str] = []
+                if over_cap or self.tool_limits:
                     function_names = self._function_tool_names()
                     offered_tools = effective_tools or []
                     effective_tools = [
                         tool
                         for tool in offered_tools
-                        if not self._is_capped_tool(tool.get("function", {}).get("name"), function_names)
+                        if not self._is_used_up(tool.get("function", {}).get("name"), function_names, over_cap)
                     ] or None
                     # Request-only nudge: without it some models write the next tool call as text.
                     tools_dropped = len(effective_tools or []) < len(offered_tools)
                     remaining = [tool.get("function", {}).get("name") for tool in effective_tools or []]
-                    if tools_dropped and any(self._is_uncapped_tool(name) for name in remaining):
-                        # Uncapped tools are still offered, so don't tell the model that all tools are off.
-                        capped = [
+                    if tools_dropped and remaining:
+                        # Other tools are still offered, so don't tell the model that all tools are off.
+                        used_up = [
                             name
                             for name in (tool.get("function", {}).get("name") for tool in offered_tools)
                             if name not in remaining
                         ]
-                        reached_prompt, retry_prompt = _max_tool_calls_prompts(capped, remaining)
+                        reached_prompt, retry_prompt = _max_tool_calls_prompts(used_up, remaining)
                     if tools_dropped:
                         request_messages = [*cited_messages, OpenAIUserMessageParam(content=reached_prompt)]
-                    if not effective_tools or (
+                    if ((over_cap or tools_dropped) and not effective_tools) or (
                         isinstance(chat_tool_choice, dict)
-                        and self._is_capped_tool(chat_tool_choice.get("function", {}).get("name"), function_names)
+                        and self._is_used_up(chat_tool_choice.get("function", {}).get("name"), function_names, over_cap)
                     ):
                         chat_tool_choice = None
+                    web_nudge = self._web_limit_nudge(remaining)
+                    if web_nudge:
+                        request_messages = [*request_messages, OpenAIUserMessageParam(content=web_nudge)]
+                if force_answer:
+                    # Only server-side tools go; the caller's function tools stay offered.
+                    function_names = self._function_tool_names()
+                    offered_names = [tool.get("function", {}).get("name") for tool in base_tools or []]
+                    effective_tools = [
+                        tool for tool in base_tools or [] if tool.get("function", {}).get("name") in function_names
+                    ] or None
+                    remaining = [tool.get("function", {}).get("name") for tool in effective_tools or []]
+                    chat_tool_choice, tools_dropped = ("auto" if effective_tools else None), True
+                    reached_prompt, retry_prompt = (
+                        _max_tool_calls_prompts([n for n in offered_names if n not in remaining], remaining)
+                        if remaining
+                        else (_MAX_TOOL_CALLS_REACHED_PROMPT, _MAX_TOOL_CALLS_RETRY_PROMPT)
+                    )
+                    request_messages = [*cited_messages, OpenAIUserMessageParam(content=reached_prompt)]
 
                 logprobs = (
                     True
@@ -910,6 +971,8 @@ class StreamingResponseOrchestrator:
                     # This is especially important when "auto" was used as input
                     self.service_tier = completion_result_data.service_tier
                 current_response = self._build_chat_completion(completion_result_data)
+                if force_answer:
+                    self._drop_server_calls(current_response)
                 (
                     function_tool_calls,
                     non_function_tool_calls,
@@ -988,6 +1051,7 @@ class StreamingResponseOrchestrator:
                             )
                         )
                 # Execute tool calls and coordinate results
+                executed_before = self.accumulated_builtin_tool_calls
                 async for stream_event in self._coordinate_tool_execution(
                     function_tool_calls,
                     non_function_tool_calls,
@@ -997,16 +1061,13 @@ class StreamingResponseOrchestrator:
                 ):
                     yield stream_event
                 messages = next_turn_messages
+                if force_answer:
+                    break
                 if not function_tool_calls and not non_function_tool_calls and not has_hallucinated_retries:
                     break
-                if (
-                    tools_dropped
-                    and non_function_tool_calls
-                    and not function_tool_calls
-                    and not any(self._is_uncapped_tool(tc.function.name) for tc in non_function_tool_calls)
-                ):
-                    # Past the cap these calls were only skipped; asking again rarely ends in an answer.
-                    logger.info("Exiting inference loop on a server-side tool call past max_tool_calls")
+                if tools_dropped and not remaining and non_function_tool_calls and not function_tool_calls:
+                    # No tool was offered, so these calls were only skipped; asking again rarely ends in an answer.
+                    logger.info("Exiting inference loop on a server-side tool call with every tool used up")
                     break
 
                 if has_hallucinated_retries:
@@ -1025,6 +1086,15 @@ class StreamingResponseOrchestrator:
                 if function_tool_calls:
                     logger.info("Exiting inference loop since there is a function (client-side) tool call")
                     break
+                if (
+                    non_function_tool_calls
+                    and not has_hallucinated_retries
+                    and self.accumulated_builtin_tool_calls == executed_before
+                ):
+                    # Every call was skipped; with other tools still offered the model can repeat this until
+                    # max_infer_iters, so the next turn has no tools and must answer.
+                    logger.info("Every server-side tool call was skipped, asking for an answer without tools")
+                    force_answer = True
 
                 n_iter += 1
                 # After first iteration, reset tool_choice to "auto" to let model decide freely
@@ -1216,6 +1286,25 @@ class StreamingResponseOrchestrator:
         """Whether a chat tool name is a server-executed built-in or MCP tool."""
         return name in _SERVER_SIDE_BUILTIN_TOOL_NAMES or name in self.mcp_tool_to_server
 
+    def _drop_server_calls(self, response: OpenAIChatCompletion) -> None:
+        """On the answer turn, drop calls the server would run; calls for the caller's functions stay."""
+        response_tools = self.ctx.response_tools or []
+        has_client_tools = any(t.type == "function" or (t.type == "namespace" and t.tools) for t in response_tools)
+        for choice in response.choices:
+            calls = choice.message.tool_calls or []
+            kept = [call for call in calls if self._is_client_call(call, response_tools, has_client_tools)]
+            if len(kept) < len(calls):
+                logger.info("Dropping server-side tool calls on the answer turn", dropped=len(calls) - len(kept))
+                choice.message.tool_calls = kept or None
+
+    def _is_client_call(self, call: Any, response_tools: list, has_client_tools: bool) -> bool:
+        """Whether _separate_tool_calls would return this call to the caller instead of running it."""
+        if not isinstance(call, OpenAIChatCompletionToolCall) or call.function is None:
+            return True
+        if is_function_tool_call(call, response_tools):
+            return True
+        return has_client_tools and not self._is_server_side_tool(call.function.name)
+
     def _function_tool_names(self) -> set[str]:
         """Chat-layer names that is_function_tool_call routes to a user function tool."""
         names: set[str] = set()
@@ -1227,23 +1316,49 @@ class StreamingResponseOrchestrator:
                     names.update((f.name, qualified_namespace_tool_name(t.name, f.name)))
         return names
 
-    def _is_capped_tool(self, name: str | None, function_names: set[str]) -> bool:
-        """Whether max_tool_calls applies to a tool; function tools win a name clash, as in _separate_tool_calls."""
-        return name not in function_names and self._is_server_side_tool(name) and not self._is_uncapped_tool(name)
-
-    def _is_uncapped_tool(self, name: str | None) -> bool:
-        server = self.mcp_tool_to_server.get(name) if name else None
-        return server is not None and self._is_uncapped_server(server)
-
-    def _has_uncapped_label(self, server: OpenAIResponseInputToolMCP) -> bool:
-        # Enough to soft-fail a listing; dropping a server never grants a caller anything.
-        return server.server_label in self.uncapped_mcp_labels
-
-    def _is_uncapped_server(self, server: OpenAIResponseInputToolMCP) -> bool:
-        # The label alone is caller-chosen; the trusted server_url ties it to an operator-run server.
-        if not self._has_uncapped_label(server) or not server.server_url:
+    def _is_used_up(self, name: str | None, function_names: set[str], over_cap: bool) -> bool:
+        """Whether a tool is no longer offered; function tools win a name clash, as in _separate_tool_calls."""
+        if name in function_names or not self._is_server_side_tool(name):
             return False
-        return matches_trusted_url_prefix(server.server_url, self.tool_executor.trusted_mcp_url_prefixes)
+        if over_cap:
+            return True
+        if name == "web_search" and name not in self.mcp_tool_to_server:
+            # One function serves searches and page reads, so it stays while either has calls left.
+            return self._limit_reached("web_search") and self._limit_reached("web_page")
+        return self._limit_reached(self._tool_limit_key(name, None))
+
+    def _web_limit_nudge(self, offered: list[str]) -> str | None:
+        """Tell the model which half of the shared web_search function is used up while the other half is left."""
+        if "web_search" not in offered or "web_search" in self.mcp_tool_to_server:
+            return None
+        searches_done, pages_done = self._limit_reached("web_search"), self._limit_reached("web_page")
+        if searches_done and not pages_done:
+            return "Web searches are used up for this response; you may still open pages with web_search and a url."
+        if pages_done and not searches_done:
+            return "Opening pages is used up for this response; you may still search with web_search and a query."
+        return None
+
+    def _tool_limit_key(self, name: str | None, arguments: str | None) -> str | None:
+        """The avey_tool_limits name a call counts toward: web_page, web_search, file_search or the MCP label."""
+        if name and name in self.mcp_tool_to_server:
+            return self.mcp_tool_to_server[name].server_label
+        if name == "web_search":
+            try:
+                args = json.loads(arguments or "{}")
+            except ValueError:
+                args = None
+            url = args.get("url") if isinstance(args, dict) else None
+            return "web_page" if isinstance(url, str) and url else "web_search"
+        return name if name == "file_search" else None
+
+    def _limit_reached(self, key: str | None) -> bool:
+        if key is None or key not in self.tool_limits:
+            return False
+        return self.tool_calls_by_key.get(key, 0) >= self.tool_limits[key]
+
+    def _has_soft_fail_label(self, server: OpenAIResponseInputToolMCP) -> bool:
+        # By label alone: dropping a server never grants a caller anything.
+        return server.server_label in self.soft_fail_mcp_labels
 
     def _history_tool_calls(
         self, tool_calls: list[OpenAIChatCompletionToolCall] | None
@@ -2035,14 +2150,26 @@ class StreamingResponseOrchestrator:
         """Coordinate execution of both function and non-function tool calls."""
         # Execute non-function tool calls
         for tool_call in non_function_tool_calls:
-            uncapped = self._is_uncapped_tool(tool_call.function.name)
+            limit_key = self._tool_limit_key(tool_call.function.name, tool_call.function.arguments)
+            if limit_key is not None and self._limit_reached(limit_key):
+                # Past this tool's own limit: skipped, counted toward neither budget.
+                limit = self.tool_limits[limit_key]
+                logger.info("Ignoring tool call since its tool reached its limit", tool=limit_key, limit=limit)
+                next_turn_messages.append(
+                    OpenAIToolMessageParam(
+                        content=f"Tool call skipped: the {limit_key} call limit ({limit}) for this response "
+                        "was reached. Answer without it.",
+                        tool_call_id=tool_call.id,
+                    )
+                )
+                if limit_key not in self.tool_limits_reported:
+                    self.tool_limits_reported.add(limit_key)
+                    async for event in self._add_tool_limit_reached(limit_key, limit, output_messages):
+                        yield event
+                continue
             # if total calls made to built-in and mcp tools exceed max_tool_calls
             # then create a tool response message indicating the call was skipped
-            if (
-                not uncapped
-                and self.max_tool_calls is not None
-                and self.accumulated_builtin_tool_calls >= self.max_tool_calls
-            ):
+            if self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls:
                 logger.info(
                     "Ignoring built-in and mcp tool call since reached the limit", max_tool_calls=self.max_tool_calls
                 )
@@ -2134,8 +2261,9 @@ class StreamingResponseOrchestrator:
                 next_turn_messages.append(tool_response_message)
 
             # Track number of calls made to built-in and mcp tools
-            if not uncapped:
-                self.accumulated_builtin_tool_calls += 1
+            self.accumulated_builtin_tool_calls += 1
+            if limit_key:
+                self.tool_calls_by_key[limit_key] = self.tool_calls_by_key.get(limit_key, 0) + 1
 
         # Execute function tool calls (client-side)
         for tool_call in function_tool_calls:
@@ -2169,6 +2297,21 @@ class StreamingResponseOrchestrator:
                 output_index=len(output_messages) - 1,
                 sequence_number=self.sequence_number,
             )
+
+    async def _add_tool_limit_reached(
+        self, tool: str, limit: int, output_messages: list[OpenAIResponseOutput]
+    ) -> AsyncIterator[OpenAIResponseObjectStream]:
+        item = OpenAIResponseToolLimitReached(id=f"tlr_{uuid.uuid4().hex}", tool=tool, limit=limit)
+        output_index = len(output_messages)
+        output_messages.append(item)
+        self.sequence_number += 1
+        yield OpenAIResponseObjectStreamResponseOutputItemAdded(
+            response_id=self.response_id, item=item, output_index=output_index, sequence_number=self.sequence_number
+        )
+        self.sequence_number += 1
+        yield OpenAIResponseObjectStreamResponseOutputItemDone(
+            response_id=self.response_id, item=item, output_index=output_index, sequence_number=self.sequence_number
+        )
 
     async def _process_new_tools(
         self, tools: list[OpenAIResponseInputTool], output_messages: list[OpenAIResponseOutput]
@@ -2291,7 +2434,7 @@ class StreamingResponseOrchestrator:
             # https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/#execute-tool-span
             # Bound only servers with a listed label: they ride on every request, and a hung one would stall them all.
             # asyncio.timeout (not wait_for) keeps the MCP session's task groups in this task.
-            list_timeout = self.uncapped_mcp_list_timeout_seconds if self._has_uncapped_label(mcp_tool) else None
+            list_timeout = self.soft_fail_mcp_list_timeout_seconds if self._has_soft_fail_label(mcp_tool) else None
             with tracer.start_as_current_span("list_mcp_tools", attributes=attributes):
                 async with asyncio.timeout(list_timeout):
                     tool_defs = await list_mcp_tools(
@@ -2347,14 +2490,18 @@ class StreamingResponseOrchestrator:
                 yield stream_event
 
         except Exception as e:
-            if tool_defs is None and self._has_uncapped_label(mcp_tool):
+            if tool_defs is None and self._has_soft_fail_label(mcp_tool):
                 # By label alone, so a server_url outside the trusted prefix (e.g. a mismatched port) also degrades.
+                timed_out = isinstance(e, TimeoutError)
                 logger.warning(
                     "Failed to list MCP tools, continuing without this server",
                     server_label=mcp_tool.server_label,
                     server_url=mcp_tool.server_url,
-                    timed_out=isinstance(e, TimeoutError),
+                    timed_out=timed_out,
                     error=str(e) or type(e).__name__,
+                )
+                _mcp_soft_fail_total.add(
+                    1, {"server_label": mcp_tool.server_label, "reason": "timeout" if timed_out else "error"}
                 )
                 self.sequence_number += 1
                 yield OpenAIResponseObjectStreamResponseMcpListToolsFailed(sequence_number=self.sequence_number)

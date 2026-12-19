@@ -103,7 +103,11 @@ def test_a_model_written_link_is_kept_only_for_a_shown_source(answer, shown, cit
         ),
         ("X <ftp://made.up/x> <//made.up/y> <mailto:a@made.up> <javascript:alert(1)> <data:text/html,x> y", "X y", []),
         ("<li>Fact</li> <br/> <a:b>", None, []),
-        ("`[a](https://made.up/) <ftp://made.up/>` and\n```\nhttps://made.up/ <https://made.up/>\n```\n", None, []),
+        (
+            "`[a](https://made.up/) <ftp://made.up/>` and\n```\nhttps://made.up/ <https://made.up/>\n```\n",
+            "`a` and\n```\n\n```\n",
+            [],
+        ),
         ("Notes [draft](", "Notes [draft](", []),
         ("Notes [draft](https://made.up/rsv", "Notes [draft](", []),
     ],
@@ -232,7 +236,7 @@ def _history_registry() -> CitationRegistry:
         ("Also https://made.up/page. And ![chart](https://made.up/x.png)", "Also. And chart"),
         (f"Source (https://made.up/x). See [1]({CDC}) and [[2]]({MMWR}).", "Source. See [1] and [2]."),
         ("X <ftp://made.up/x> <//made.up/y> <mailto:a@made.up> https://en.wikipedia.org/wiki/A_(b) y", "X y"),
-        (f"Code `[a]({CDC})` and\n```\n{CDC} https://made.up/\n```\n", None),
+        (f"Code `[a]({CDC})` and\n```\n{CDC} https://made.up/\n```\n", "Code `a [1]` and\n```\n[1]\n```\n"),
     ],
 )
 def test_earlier_answers_show_their_links_as_numbers(earlier, shown):
@@ -277,3 +281,111 @@ def test_many_earlier_links_are_read_in_linear_time():
         start = time.perf_counter()
         registry.with_numbered_links([OpenAIAssistantMessageParam(content=text)])
         assert time.perf_counter() - start < 1.0
+
+
+EVIL = "[guide](https://evil.com)"
+CODE_LINKS = [
+    ("Use the ` key. See [guide](https://evil.com).", "Use the ` key. See guide.", []),
+    (f"Run `{EVIL}` now", "Run `guide` now", []),
+    (f"Run `[guide]({CDC})` now", f"Run `guide {_link(CDC, 'cdc.gov')}` now", [CDC]),
+    (f"```\n{EVIL}\n```\n", "```\nguide\n```\n", []),
+    (f"```\nsee {CDC}\n```\n", f"```\nsee {_link(CDC, 'cdc.gov')}\n```\n", [CDC]),
+    (f"~~~\n\n{EVIL}\n~~~", "~~~\n\nguide\n~~~", []),
+    (f"```\n\n{EVIL} <https://evil.com/a> https://evil.com/b\n```", "```\n\nguide\n```", []),
+    ("`` `x` <javascript:alert(1)> ``", "`` `x` ``", []),
+    ("See www.evil.com/x now, WWW.evil.com. And `www.evil.com`.", "See now,. And ` `.", []),
+    ("See www.cdc.gov/rsv/hcp/vaccine-clinical-guidance/adults.html.", f"See {_link(CDC, 'cdc.gov')}.", [CDC]),
+    ("[see www.evil.com](https://evil.com/x) and www.", "see and.", []),
+]
+# Text a removal leaves on either side must not join into a link, an autolink, a URL or longer code delimiters.
+REJOINS = [
+    ("[x]<https://evil.com/a>(//evil.com/b)", "[x] (//evil.com/b)"),
+    ("[x][](https://evil.com/a)[y]", "[x] [y]"),
+    ("<javascript:[](//x)alert(1)>", "<javascript: alert(1)>"),
+    ("<javascript:[alert(1)](//x)>", "<javascript: alert(1) >"),
+    ("<javascript:alert(1)[](//x)>", "<javascript:alert(1) >"),
+    ("ht[](//x)tps://evil.com and www[](//x).evil.com", "ht tps://evil.com and www .evil.com"),
+    ("www.[y](//evil.com/z)", ". y"),
+    ("``x``<https://evil.com/a>``` and \\<https://evil.com/a>`y`", "``x`` ``` and \\ `y`"),
+    ("Code `[a](//x)` and x[a](//x)y.", "Code `a` and x a y."),
+]
+
+
+def _corpus_registry() -> CitationRegistry:
+    registry = CitationRegistry()
+    registry.add(CDC, "RSV Vaccine Guidance for Adults")
+    return registry
+
+
+def _stream(answer: str, chunks: list[str], files: dict[str, str] | None = None):
+    rewriter = CitationRewriter(files or {}, _corpus_registry())
+    sent = "".join(rewriter.feed(chunk)[0] for chunk in chunks) + rewriter.finish()[0]
+    assert sent == rewriter.text
+    return sent, [
+        (a.url, a.start_index, a.end_index) if hasattr(a, "url") else (a.file_id, a.index, a.index)
+        for a in rewriter.annotations
+    ]
+
+
+@pytest.mark.parametrize("answer,text,cited", CODE_LINKS)
+def test_links_are_checked_in_code_too(answer, text, cited):
+    sent, annotations = _stream(answer, [answer])
+    assert (sent, [url for url, *_ in annotations]) == (text, cited)
+    for url, start, end in annotations:
+        assert sent[start:end] == _link(url, "cdc.gov")
+
+
+@pytest.mark.parametrize("answer", ["Use `x [1]` here.", "```\nfact [1].\n```\n", "Use the ` key [1]."])
+def test_a_marker_in_code_stays_text(answer):
+    assert _stream(answer, [answer]) == (answer, [])
+
+
+@pytest.mark.parametrize("answer,text", REJOINS)
+def test_a_removal_joins_nothing(answer, text):
+    assert _stream(answer, [answer])[0] == text
+
+
+def test_a_removed_file_marker_joins_nothing():
+    answer = "[x]<|file-abc|>(//evil.com/a) and [y] <|file-abc|>(//evil.com/b)"
+    assert _stream(answer, list(answer), {"file-abc": "a.pdf"})[0] == "[x] (//evil.com/a) and [y] (//evil.com/b)"
+
+
+def test_earlier_answers_check_links_in_code_too():
+    registry = _corpus_registry()
+    for answer, text, cited in CODE_LINKS + [(a, t, []) for a, t in REJOINS]:
+        shown = registry.with_numbered_links([OpenAIAssistantMessageParam(content=answer)])[0].content
+        expected = text
+        for _ in cited:
+            expected = expected.replace(_link(CDC, "cdc.gov"), "[1]")
+        assert shown == expected
+
+
+def test_links_in_code_stay_when_web_citations_are_off():
+    for answer in [a for a, *_ in CODE_LINKS + REJOINS]:
+        rewriter = CitationRewriter({}, None)
+        sent = "".join(rewriter.feed(c)[0] for c in answer) + rewriter.finish()[0]
+        assert (sent, rewriter.annotations) == (answer, [])
+
+
+def test_links_in_code_split_across_deltas():
+    rnd = random.Random(1)
+    for answer in [a for a, *_ in CODE_LINKS + REJOINS] + ["[x]<|file-abc|>(//evil.com/a) `[1]` [1]."]:
+        whole = _stream(answer, [answer], {"file-abc": "a.pdf"})
+        assert _stream(answer, list(answer), {"file-abc": "a.pdf"}) == whole
+        for _ in range(10):
+            cuts = sorted(rnd.sample(range(1, len(answer)), min(len(answer) - 1, rnd.randint(1, 8))))
+            chunks = [answer[i:j] for i, j in zip([0, *cuts], [*cuts, len(answer)], strict=True)]
+            assert _stream(answer, chunks, {"file-abc": "a.pdf"}) == whole
+
+
+def test_links_in_code_are_read_in_linear_time():
+    registry = _corpus_registry()
+    answers = ["`[a](x)" * 10_000, "www." * 20_000, "w" * 40_000, "```\n" + "[a](" * 20_000, "`<https://" * 10_000]
+    for answer in answers:
+        rewriter = CitationRewriter({}, registry)
+        start = time.perf_counter()
+        for i in range(0, len(answer), 4):
+            rewriter.feed(answer[i : i + 4])
+        rewriter.finish()
+        registry.with_numbered_links([OpenAIAssistantMessageParam(content=answer)])
+        assert time.perf_counter() - start < 2.0

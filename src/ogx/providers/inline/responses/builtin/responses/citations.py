@@ -114,21 +114,25 @@ _URL_CHAR = r"[^\s()<>\[\]`!]"
 # A bare URL may end in one pair of parentheses. Text after them would let a URL inside it start a hold.
 _URL_REST = rf"{_URL_CHAR}{{0,2048}}+(?:\({_URL_CHAR}{{0,256}}+\))?"
 _BARE_URL = rf"(?i:https?)://{_URL_REST}"
+# GFM also links "www." without a scheme, even with nothing after it.
+_WWW_URL = rf"(?i:www)\.{_URL_REST}"
 _BARE_URL_START = rf"{_URL_CHAR}{{0,2048}}+(?:\({_URL_CHAR}{{0,256}}+\)?)?"
 # Any scheme or none ("//host"), so a javascript:, data: or mailto: autolink is removed like an unlisted page.
 _AUTOLINK = rf"(?:[A-Za-z][A-Za-z0-9+.-]{{1,31}}:|//){_URL_REST}"
 _MODEL_LINK = (
     rf"(?P<space> )?(?P<lparen>\()?(?:(?P<bang>!)?\[(?P<link_text>{_LINK_TEXT}|\[{_NUMBER}\])\]\((?P<dest>{_DEST})\)"
-    rf"|<(?P<auto>{_AUTOLINK})>|(?P<bare>{_BARE_URL}))(?(lparen)\))"
+    rf"|<(?P<auto>{_AUTOLINK})>|(?P<bare>{_BARE_URL}|{_WWW_URL}))(?(lparen)\))"
 )
 _TOKEN_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_FILE}|{_MODEL_LINK}|\[(?P<numbers>{_NUMBERS})\]")
 _HOLD_LINKS = re.compile(
     rf"{_HOLD.pattern}| ?\(?!?(?:\[(?:{_LINK_TEXT}|\[(?:{_NUMBER}\]?)?)(?:\](?:\({_DEST_START}\)?)?)?)?\Z"
     rf"| ?\(?(?i:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/{_BARE_URL_START})?)?)?)?)?)?)?)\Z"
+    rf"| ?\(?(?i:w(?:w(?:w(?:\.{_BARE_URL_START})?)?)?)\Z"
     rf"| ?\(?<(?:[A-Za-z][A-Za-z0-9+.-]{{0,31}}(?::{_BARE_URL_START}>?)?|/(?:/{_BARE_URL_START}>?)?)?\Z"
 )
-_BARE_URLS = re.compile(_BARE_URL)
-_HISTORY_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_MODEL_LINK}")
+_BARE_URLS = re.compile(rf"{_BARE_URL}|{_WWW_URL}")
+# A renderer may not read code where we do, so links are checked in code too; code only keeps [N] as text.
+_MODEL_LINKS = re.compile(_MODEL_LINK)
 # Link text that is only a number, likely a copied marker; the citation shows its source instead.
 _NUMBER_TEXT = re.compile(r"\[?[0-9]{1,4}\]?")
 # Trailing characters a bare URL leaves to the sentence, as GitHub's autolinks do.
@@ -141,12 +145,11 @@ _NOT_AFTER_VALUE = frozenset("=:")
 # Punctuation, in any script, that may follow a citation; the rest would make it a link, a word, a path or a label.
 _NOT_AFTER = frozenset("-'/(]:")
 _MARKDOWN_AFTER = frozenset("*_~<")
-# Inside code opened by a run of 1, 2 or 3+ backticks: what ends it, or a file marker.
-_CODE = {
-    1: re.compile(rf"(?:(?<!`)`(?!`)|\n)|{_FILE}"),
-    2: re.compile(rf"(?:(?<!`)``(?!`)|\n)|{_FILE}"),
-    3: re.compile(rf"(?<!`)`{{3,}}|{_FILE}"),
-}
+# Inside code opened by a run of 1, 2 or 3+ backticks: what ends it, or a file marker, or with web citations on
+# a model link.
+_CODE_END = {1: r"(?<!`)`(?!`)|\n", 2: r"(?<!`)``(?!`)|\n", 3: r"(?<!`)`{3,}"}
+_CODE = {n: re.compile(rf"(?:{end})|{_FILE}") for n, end in _CODE_END.items()}
+_CODE_LINKS = {n: re.compile(rf"(?P<ticks>{end})|{_FILE}|{_MODEL_LINK}") for n, end in _CODE_END.items()}
 
 
 def valid_url(url: object) -> str | None:
@@ -302,22 +305,22 @@ class CitationRegistry:
 
     def _numbered_links(self, text: str) -> str:
         out: list[str] = []  # no empty pieces
-        code, i, number_end = 0, 0, -2
-        while match := (_CODE[code] if code else _HISTORY_LINKS).search(text, i):
-            out.extend(filter(None, [text[i : match.start()]]))
+        i, number_end, removed = 0, -2, -1
+
+        def add(*pieces: str) -> None:
+            for piece in filter(None, pieces):
+                if len(out) == removed and _joins(out[-1][-1] if out else "", piece[0]):
+                    out.append(" ")
+                out.append(piece)
+
+        while match := _MODEL_LINKS.search(text, i):
+            add(text[i : match.start()])
             i = match.end()
-            if code:
-                code = code if match["pipe"] or match["bracket"] or match["round"] else 0
-                out.append(match[0])
-                continue
-            if match["ticks"]:
-                code = min(len(match["ticks"]), 3)
-                out.append(match[0])
-                continue
             source, link_text, trailing = _link_parts(match, self)
             if source is None:
                 kept = f"({link_text})" if link_text and match["lparen"] else link_text
-                out.extend(filter(None, [match["space"] if kept else "", kept]))
+                removed = len(out) if kept else removed
+                add(match["space"] if kept else "", kept)
             else:
                 out.extend(filter(None, [match["space"], link_text if _shows_text(link_text, source) else ""]))
                 if number_end == len(out) - 1 and not out[-1].strip(" \t"):
@@ -326,8 +329,9 @@ class CitationRegistry:
                     out.append(" ")
                 out.append(f"[{self.numbers[source.url]}]")
                 number_end = len(out)
-            out.extend(filter(None, [trailing]))
-        out.append(text[i:])
+            add(trailing)
+            removed = len(out) if source is None else -1
+        add(text[i:])
         return "".join(out)
 
     def number_replayed(self, text: str) -> str:
@@ -457,9 +461,26 @@ def _link_parts(match: re.Match[str], registry: CitationRegistry) -> tuple[WebSo
     text = "" if _NUMBER_TEXT.fullmatch(text) else text
     if not match["bare"]:
         return registry.cited_url(match["dest"] or match["auto"]), text, ""
-    source, url = registry.cited_bare_url(match["bare"])
+    bare = match["bare"]
+    schemes = ("https://", "http://") if bare[:1] in "wW" else ("",)
+    (source, url), scheme = max(((registry.cited_bare_url(s + bare), s) for s in schemes), key=lambda n: bool(n[0][0]))
     # In parentheses the URL is all there is; punctuation before ")" is not the sentence's.
-    return source, text, "" if match["lparen"] else match["bare"][len(url) :]
+    return source, text, "" if match["lparen"] else bare[len(url) - len(scheme) :]
+
+
+def _joins(before: str, after: str) -> bool:
+    """Whether the characters on either side of removed text would join into markdown neither side had: a link,
+    an autolink or URL, or a longer backtick or tilde run or an escape."""
+    if not before or not after or before.isspace() or after.isspace():
+        return False
+    return (
+        (before == "]" and after in "([")
+        or (before == after and before in "`~")
+        or before == "\\"
+        or after == ">"
+        or ((before.isalnum() or before in ".:/<") and (after.isalnum() or after in ":/("))
+        or (before in "wW" and after == ".")
+    )
 
 
 def _shows_text(text: str, source: WebSource) -> bool:
@@ -483,7 +504,8 @@ def _url_citation_titles(items: list[object]) -> dict[str, str]:
 
 
 class CitationRewriter:
-    """Rewrites one streamed answer. Web markers stay text inside backtick code spans and fences; file markers do not.
+    """Rewrites one streamed answer. Web markers stay text inside backtick code spans and fences; file markers and
+    model links do not.
 
     files maps the file ids file_search returned in this response to their filenames, best first. sources is
     None when web citations are off.
@@ -511,7 +533,10 @@ class CitationRewriter:
         self._link_end = -1
         self._last_visible = ""
         self._links = 0
+        # Where text was removed in the output, so _emit keeps what was on either side of it apart.
+        self._removed = -1
         self._token, self._hold = (_TOKEN, _HOLD) if sources is None else (_TOKEN_LINKS, _HOLD_LINKS)
+        self._code_token = _CODE if sources is None else _CODE_LINKS
 
     @property
     def text(self) -> str:
@@ -537,19 +562,19 @@ class CitationRewriter:
         first_out, first_annotation = len(self._out), len(self.annotations)
         buf, i = self._buf, self._start
         while i < end:
-            match = (_CODE[self._code] if self._code else self._token).search(buf, i, end)
+            match = (self._code_token[self._code] if self._code else self._token).search(buf, i, end)
             if match is None:
                 self._emit(buf[i:end])
                 break
             self._emit(buf[i : match.start()])
             if match["pipe"] or match["bracket"] or match["round"]:
                 self._file(match)
-            elif self._code:
+            elif self._code and (self._sources is None or match["ticks"]):
                 self._code = 0
                 self._emit(match[0])
-            elif match["numbers"]:
+            elif not self._code and match["numbers"]:
                 self._web(match)
-            elif match["ticks"]:
+            elif not self._code and match["ticks"]:
                 self._code = min(len(match["ticks"]), 3)
                 self._emit(match[0])
             else:
@@ -601,15 +626,15 @@ class CitationRewriter:
 
     def _cite(self, source: WebSource, link: str | None = None) -> None:
         link = link or f"([{source.label}]({source.target}))"
+        self._emit(link)
         self.annotations.append(
             OpenAIResponseAnnotationCitation(
-                start_index=self._out_len,
-                end_index=self._out_len + len(link),
+                start_index=self._out_len - len(link),
+                end_index=self._out_len,
                 url=source.url,
                 title=source.title,
             )
         )
-        self._emit(link)
         self._link_end = self._out_len
         self._links += 1
 
@@ -618,17 +643,21 @@ class CitationRewriter:
         that is only a URL or the source's domain is dropped."""
         assert self._sources is not None  # links are only tokens when web citations are on
         source, text, trailing = _link_parts(match, self._sources)
-        if source is None or self._links >= _MAX_LINKS:
-            kept = f"({text})" if text and match["lparen"] else text
-            self._emit(f"{match['space'] or ''}{kept}" if kept else "")
-        else:
+        if source is not None and self._links < _MAX_LINKS:
             self._emit(match["space"] or "")
             if _shows_text(text, source):
                 self._emit(text)
             if self._out and not self._out[-1][-1].isspace():
                 self._emit(" ")
             self._cite(source)
+            self._emit(trailing)
+            return
+        kept = f"({text})" if text and match["lparen"] else text
+        if kept:
+            self._removed = self._out_len
+        self._emit(f"{match['space'] or ''}{kept}" if kept else "")
         self._emit(trailing)
+        self._removed = self._out_len
 
     def _file(self, match: re.Match[str]) -> None:
         file_id = match["pipe"] or match["bracket"] or match["round"]
@@ -639,9 +668,15 @@ class CitationRewriter:
         self.annotations.append(
             OpenAIResponseAnnotationFileCitation(file_id=file_id, filename=filename, index=self._out_len)
         )
+        if self._sources is not None:
+            self._removed = self._out_len
 
     def _emit(self, text: str) -> None:
         if text:
+            if self._removed == self._out_len:
+                self._removed = -1
+                if _joins(self._tail[-1:], text[0]):
+                    self._emit(" ")
             self._out.append(text)
             self._out_len += len(text)
             self._tail = (self._tail + text)[-2:]

@@ -243,17 +243,27 @@ async def test_closed_stream_logs_one_cancelled_summary(
 async def test_cancelled_stream_logs_one_cancelled_summary(
     openai_responses_impl, mock_inference_api, web_search_tool, calc_server, recorded, caplog
 ):
-    async def consume(events):
-        async for _ in events:
-            raise asyncio.CancelledError
+    """A task cancelled while the model call is in flight: the cancellation lands inside the generator."""
+    turns, _, _, _ = recorded
+    in_flight, never = asyncio.Event(), asyncio.Event()
 
-    async def stop(events):
-        with pytest.raises(asyncio.CancelledError):
-            await consume(events)
-        await events.aclose()
+    async def hanging_model_call(params):
+        in_flight.set()
+        await never.wait()
+
+    mock_inference_api.openai_chat_completion.side_effect = hanging_model_call
+
+    async def consume():
+        async for _ in await _create_with_calc_stream(openai_responses_impl):
+            pass
 
     with caplog.at_level("INFO", logger=_SUMMARY_LOGGER):
-        await _first_event_then(openai_responses_impl, mock_inference_api, stop)
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(in_flight.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
     (summary,) = _summaries(caplog)
-    assert summary["outcome"] == "cancelled"
+    assert summary["outcome"] == "cancelled" and summary["turn_count"] == 1
+    turns.assert_called_once_with(1, {"model": "unknown", "outcome": "cancelled"})

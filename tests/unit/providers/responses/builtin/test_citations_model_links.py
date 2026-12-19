@@ -108,8 +108,8 @@ def test_a_model_written_link_is_kept_only_for_a_shown_source(answer, shown, cit
             "`a` and\n```\n\n```\n",
             [],
         ),
-        ("Notes [draft](", "Notes [draft](", []),
-        ("Notes [draft](https://made.up/rsv", "Notes [draft](", []),
+        ("Notes [draft](", "Notes [draft] (", []),
+        ("Notes [draft](https://made.up/rsv", "Notes [draft] (", []),
     ],
 )
 def test_model_written_links(answer, text, cited):
@@ -301,9 +301,8 @@ CODE_LINKS = [
 REJOINS = [
     ("[x]<https://evil.com/a>(//evil.com/b)", "[x] (//evil.com/b)"),
     ("[x][](https://evil.com/a)[y]", "[x] [y]"),
-    ("<javascript:[](//x)alert(1)>", "<javascript: alert(1)>"),
-    ("<javascript:[alert(1)](//x)>", "<javascript: alert(1) >"),
-    ("<javascript:alert(1)[](//x)>", "<javascript:alert(1) >"),
+    ("<javascript:[](//x)alert(1)> and <javascript:[alert(1)](//x)>", " and"),
+    ("<javascript:alert(1)[](//x)> and <javascript:\\[r][]>", " and"),
     ("ht[](//x)tps://evil.com and www[](//x).evil.com", "ht tps://evil.com and www .evil.com"),
     ("www.[y](//evil.com/z)", ". y"),
     ("``x``<https://evil.com/a>``` and \\<https://evil.com/a>`y`", "``x`` ``` and \\ `y`"),
@@ -389,3 +388,128 @@ def test_links_in_code_are_read_in_linear_time():
         rewriter.finish()
         registry.with_numbered_links([OpenAIAssistantMessageParam(content=answer)])
         assert time.perf_counter() - start < 2.0
+
+
+CITED = _link(CDC, "cdc.gov")
+# GFM links "www." only after a space, a line start or *_~( in the raw text, and a removal leaves no URL behind.
+WWW_AND_TRAILING = [
+    ("Awww. That is sad.", "Awww. That is sad.", []),
+    ("Visit cdc.gov/www.html, a.www.b or file_www.txt", "Visit cdc.gov/www.html, a.www.b or file_", []),
+    ("wwwwww.[x](//evil.com)", "wwwwww. x", []),
+    ("x[](//q)www.evil.com and *www.evil.com*", "x and **", []),
+    ("wwwhttps://q.com. tail", "www . tail", []),
+    ("1https://q.com, and www.cdc.gov/a", "1, and", []),
+]
+# A title, spaces or a line ending around the destination, or angle brackets: the destination alone decides.
+DESTINATIONS = [
+    ("[x](//evil.com \"t\") [y](//evil.com 't') [z](//evil.com (t))", "x y z", []),
+    ("[x]( //evil.com) [y](//evil.com\n) [z](\n//evil.com\n'a\nb'\n)", "x y z", []),
+    ("[x](<//evil.com/a b>) and [y](<>) and [z](<//e\\>.com>)", "x and y and z", []),
+    (f'[x]({CDC} "CDC") and [y](<{CDC}>)', f"x {CITED} and y {CITED}", [CDC, CDC]),
+    (f"[x](//evil.com ({CDC})) and [y](//evil.com '{CDC}')", "x and y", []),
+    ("[x](//e.com/[a]) [y](//e.com/\u00a0a) [z](//e.com/\\(a)", "x y z", []),
+]
+# A "](" that starts no link we checked is split, so a link too long or too nested for us renders as text.
+SPLIT = [
+    ("[a [b](//x)](//y)", "[a b] (//y)", []),
+    ('[x](//e.com/((a))) and [y](//e.com "a\\"b)', '[x] (//e.com/((a))) and [y] (//e.com "a\\"b)', []),
+    ("[" + "a" * 400 + "](//evil.com)", "[" + "a" * 400 + "] (//evil.com)", []),
+]
+# A reference definition is removed, or becomes its citation, so [x][r], [x][] and [x] render as text.
+DEFINITIONS = [
+    ("[x][r], [r][] and [r]\n\n[r]: //evil.com", "[x][r], [r][] and [r]\n\n", []),
+    (
+        "[x][r]\n\n> [r]: <//evil.com> 't'\n- [s]:\n  //evil.com\n1. [t]: //evil.com (t)\n",
+        "[x][r]\n\n> \n- \n1. \n",
+        [],
+    ),
+    ('[r\nx]: //evil.com "a\nb"\n\n[r x]', ' "a\nb"\n\n[r x]', []),
+    (f"See [r].\n\n[r]: {CDC}", f"See [r].\n\n{CITED}", [CDC]),
+    (f"[1]: {CDC}\n\nA fact [1].", f"{CITED}\n\nA fact {CITED}.", [CDC, CDC]),
+    ("[Note]: see below\n**[Tip]:** read it", "[Note]: see below\n**[Tip]:** read it", []),
+    # A removal that leaves "[" first on a line escapes it, so no definition starts there.
+    ("[](//q)[r]: //evil.com\n- <//q>[s]: //evil.com", "\\[r]: //evil.com\n-\\[s]: //evil.com", []),
+]
+MARKDOWN_LINKS = WWW_AND_TRAILING + DESTINATIONS + SPLIT + DEFINITIONS
+
+
+@pytest.mark.parametrize("answer,text,cited", MARKDOWN_LINKS)
+def test_markdown_links_in_any_form_are_checked(answer, text, cited):
+    sent, annotations = _stream(answer, [answer])
+    assert (sent, [url for url, *_ in annotations]) == (text, cited)
+    for _, start, end in annotations:
+        assert sent[start:end] == CITED
+
+
+def test_an_earlier_citation_number_starts_no_link():
+    shown = _corpus_registry().with_numbered_links(
+        [OpenAIAssistantMessageParam(content=f"See {CDC}( //e) and [x]({CDC})[y]")]
+    )
+    assert shown[0].content == "See [1] ( //e) and x [1] [y]"
+
+
+# Low risk: GFM makes these mailto: links, which can only start an email, so they are left alone.
+def test_email_addresses_are_left_alone():
+    answer = "Mail a@evil.com, mailto:b@evil.com or xmpp:c@evil.com."
+    assert _stream(answer, [answer]) == (answer, [])
+
+
+def test_markdown_links_split_across_deltas():
+    rnd = random.Random(2)
+    for answer in [a for a, *_ in MARKDOWN_LINKS]:
+        whole = _stream(answer, [answer])
+        assert _stream(answer, list(answer)) == whole
+        for _ in range(20):
+            cuts = sorted(rnd.sample(range(1, len(answer)), min(len(answer) - 1, rnd.randint(1, 8))))
+            chunks = [answer[i:j] for i, j in zip([0, *cuts], [*cuts, len(answer)], strict=True)]
+            assert _stream(answer, chunks) == whole
+
+
+def test_earlier_answers_check_markdown_links_the_same_way():
+    registry = _corpus_registry()
+    for answer, text, _ in MARKDOWN_LINKS:
+        shown = registry.with_numbered_links([OpenAIAssistantMessageParam(content=answer)])[0].content
+        assert shown == text.replace(CITED, "[1]")
+
+
+def test_markdown_links_stay_when_web_citations_are_off():
+    for answer in [a for a, *_ in MARKDOWN_LINKS]:
+        rewriter = CitationRewriter({}, None)
+        sent = "".join(rewriter.feed(c)[0] for c in answer) + rewriter.finish()[0]
+        assert (sent, rewriter.annotations) == (answer, [])
+
+
+def test_a_definition_or_title_is_held_back_only_so_far():
+    texts = ["[r]: //x.org/" + "b" * 9000, "[x](" + " " * 9000, '[x](//x.org "' + "c" * 9000, "> " * 5000, "[" * 9000]
+    for text in texts:
+        rewriter = CitationRewriter({}, _corpus_registry())
+        held = 0
+        for char in text:
+            rewriter.feed(char)
+            held = max(held, len(rewriter._buf) - rewriter._start)
+        assert held <= 6000
+        rewriter.finish()
+        assert "](" not in rewriter.text and not rewriter.text.startswith("[r]:")
+
+
+def test_hostile_markdown_links_are_read_in_linear_time():
+    registry = _corpus_registry()
+    answers = [
+        "[x](" + " " * 40_000,
+        '[x](a "' * 10_000,
+        "[x](<" * 10_000,
+        "[r]:" * 10_000,
+        "[r]:\n" * 10_000,
+        "\n> - 1. [r]: //e" * 5_000,
+        "www" * 20_000,
+        "](" * 20_000,
+        "[" + "\\" * 40_000,
+    ]
+    for answer in answers:
+        rewriter = CitationRewriter({}, registry)
+        start = time.perf_counter()
+        for i in range(0, len(answer), 4):
+            rewriter.feed(answer[i : i + 4])
+        rewriter.finish()
+        registry.with_numbered_links([OpenAIAssistantMessageParam(content=answer)])
+        assert time.perf_counter() - start < 2.0, answer[:20]

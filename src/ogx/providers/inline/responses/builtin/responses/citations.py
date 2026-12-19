@@ -103,36 +103,75 @@ _HOLD = re.compile(
     rf"|\[(?:{_NUMBER}(?:, ?(?:{_NUMBER})?){{0,5}}(?:\](?s:.)?)?)?\Z"
 )
 # Links the model writes itself, checked when web citations are on: [text](url) or ![alt](url), alone or in
-# parentheses, an autolink <url>, or a bare URL. Each part has a fixed bound and repeats possessively, so a run of
-# link starts costs linear time. A URL stops at a character that can start another token, so no hold splits one.
-# The space before a link is part of it, so a link that leaves no text takes its space too.
+# parentheses, an autolink <url>, a bare URL, or a reference definition. Each part has a fixed bound and repeats
+# possessively, so a run of link starts costs linear time. A URL stops at a character that can start another token,
+# so no hold splits one. The space before a link is part of it, so a link that leaves no text takes its space too.
 _LINK_TEXT = r"[^\[\]`\n]{0,300}+"
-# A link destination may hold one pair of parentheses, as in a Wikipedia URL.
-_DEST = r"[^\s()\[\]]{0,2048}+(?:\([^\s()\[\]]{0,256}+\)[^\s()\[\]]{0,256}+)?"
-_DEST_START = r"[^\s()\[\]]{0,2048}+(?:\([^\s()\[\]]{0,256}+(?:\)[^\s()\[\]]{0,256}+)?)?"
+# Around a destination CommonMark allows spaces and tabs with at most one line ending.
+_SPACES = r"[ \t]{0,256}+"
+_WS = rf"{_SPACES}(?:(?:\r\n?|\n){_SPACES})?"
+_WS1 = rf"(?:[ \t]{{1,256}}+(?:(?:\r\n?|\n){_SPACES})?|(?:\r\n?|\n){_SPACES})"
+# Not a space, control or parenthesis; a backslash may escape ASCII punctuation.
+_DEST_CHAR = r"(?:[^\x00-\x20\x7f()\\]|\\[!-/:-@\[-`{-~]?)"
+# A link destination may hold one pair of parentheses, as in a Wikipedia URL, or be in angle brackets.
+_DEST = rf"{_DEST_CHAR}{{0,2048}}+(?:\({_DEST_CHAR}{{0,256}}+\){_DEST_CHAR}{{0,256}}+)?"
+_DEST_START = rf"{_DEST_CHAR}{{0,2048}}+(?:\({_DEST_CHAR}{{0,256}}+(?:\){_DEST_CHAR}{{0,256}}+)?)?"
+_ANGLE_DEST = r"(?:[^<>\r\n\\]|\\[!-/:-@\[-`{-~]?){0,2048}+"
+_TITLE = r"""(?s:"(?:[^"\\]|\\.?){0,300}+"|'(?:[^'\\]|\\.?){0,300}+'|\((?:[^()\\]|\\.?){0,300}+\))"""
+_TITLE_START = r"""(?s:"(?:[^"\\]|\\.?){0,300}+"?|'(?:[^'\\]|\\.?){0,300}+'?|\((?:[^()\\]|\\.?){0,300}+\)?)"""
+# A definition's title on its own line; one that goes on is left as text.
+_LINE_TITLE = r"""(?:"(?:[^"\\\r\n]|\\.?){0,300}+"|'(?:[^'\\\r\n]|\\.?){0,300}+'|\((?:[^()\\\r\n]|\\.?){0,300}+\))"""
+_LINK_DEST = rf"\({_WS}(?:<(?P<angle>{_ANGLE_DEST})>|(?P<dest>{_DEST}))(?:{_WS1}{_TITLE})?{_WS}\)"
+_AFTER_DEST_START = rf"(?:{_WS1}(?:{_TITLE_START}|{_TITLE}{_WS}\)?)?|{_WS}\)?)"
+_LINK_DEST_START = rf"\({_WS}(?:<{_ANGLE_DEST}(?:>{_AFTER_DEST_START})?|{_DEST}{_AFTER_DEST_START}|{_DEST_START})?"
 _URL_CHAR = r"[^\s()<>\[\]`!]"
 # A bare URL may end in one pair of parentheses. Text after them would let a URL inside it start a hold.
 _URL_REST = rf"{_URL_CHAR}{{0,2048}}+(?:\({_URL_CHAR}{{0,256}}+\))?"
+# Bare email addresses, mailto: and xmpp: are left alone: GFM links them only to start an email, a low risk.
 _BARE_URL = rf"(?i:https?)://{_URL_REST}"
-# GFM also links "www." without a scheme, even with nothing after it.
-_WWW_URL = rf"(?i:www)\.{_URL_REST}"
+# GFM also links "www." without a scheme, even with nothing after it, but not after these characters. A removal
+# never ends in one, so the character stays next to "www" (bar a URL cut at its bound).
+_WWW_URL = rf"(?<![A-Za-z0-9./:-])(?i:www)\.{_URL_REST}"
+_AUTOLINK_REST = r"[^\x00-\x20\x7f<>]{0,2048}+"
 _BARE_URL_START = rf"{_URL_CHAR}{{0,2048}}+(?:\({_URL_CHAR}{{0,256}}+\)?)?"
-# Any scheme or none ("//host"), so a javascript:, data: or mailto: autolink is removed like an unlisted page.
-_AUTOLINK = rf"(?:[A-Za-z][A-Za-z0-9+.-]{{1,31}}:|//){_URL_REST}"
+# Any scheme or none ("//host"), then anything but a space, control or angle bracket, so a javascript:, data: or
+# mailto: autolink is removed like an unlisted page.
+_AUTOLINK = rf"(?:[A-Za-z][A-Za-z0-9+.-]{{1,31}}:|//){_AUTOLINK_REST}"
 _MODEL_LINK = (
-    rf"(?P<space> )?(?P<lparen>\()?(?:(?P<bang>!)?\[(?P<link_text>{_LINK_TEXT}|\[{_NUMBER}\])\]\((?P<dest>{_DEST})\)"
+    rf"(?P<space> )?(?P<lparen>\()?(?:(?P<bang>!)?\[(?P<link_text>{_LINK_TEXT}|\[{_NUMBER}\])\]{_LINK_DEST}"
     rf"|<(?P<auto>{_AUTOLINK})>|(?P<bare>{_BARE_URL}|{_WWW_URL}))(?(lparen)\))"
 )
-_TOKEN_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_FILE}|{_MODEL_LINK}|\[(?P<numbers>{_NUMBERS})\]")
-_HOLD_LINKS = re.compile(
-    rf"{_HOLD.pattern}| ?\(?!?(?:\[(?:{_LINK_TEXT}|\[(?:{_NUMBER}\]?)?)(?:\](?:\({_DEST_START}\)?)?)?)?\Z"
-    rf"| ?\(?(?i:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/{_BARE_URL_START})?)?)?)?)?)?)?)\Z"
-    rf"| ?\(?(?i:w(?:w(?:w(?:\.{_BARE_URL_START})?)?)?)\Z"
-    rf"| ?\(?<(?:[A-Za-z][A-Za-z0-9+.-]{{0,31}}(?::{_BARE_URL_START}>?)?|/(?:/{_BARE_URL_START}>?)?)?\Z"
+# "[label]: url" at the start of a line, quote or list item, unless text follows the URL on its line. It would
+# turn [x][label], [x][] and [x] into links, so it is checked like a link. The rest of the line is held.
+_DEF_PREFIX_CHARS = " \t>*+-.)0123456789"
+_DEF_PREFIX = rf"[{re.escape(_DEF_PREFIX_CHARS)}]{{0,256}}+"
+_LABEL = r"(?:[^\[\]\\]|\\(?s:.)?){1,999}+"
+_DEF = (
+    rf"(?m:^)(?P<def_prefix>{_DEF_PREFIX})\[{_LABEL}\]:{_WS}"
+    rf"(?:<(?P<def_angle>{_ANGLE_DEST})>|(?P<def_dest>{_DEST_CHAR}{_DEST}|\({_DEST_CHAR}{{0,256}}+\){_DEST}))"
+    rf"(?:[ \t]{{1,256}}+{_LINE_TITLE})?(?![ \t]{{1,256}}+[^ \t\r\n\"'(])"
 )
+_DEF_START = (
+    rf"(?m:^){_DEF_PREFIX}(?:\[(?:[^\[\]\\]|\\(?s:.)?){{0,999}}+"
+    rf"(?:\](?::(?:[^\r\n]{{0,4096}}+|[ \t]{{0,256}}+(?:\r\n?|\n)[^\r\n]{{0,4096}}+))?)?)?\Z"
+)
+# A "(" right after "]" that starts no link we checked: split from it, so the renderer cannot read one there.
+_SPLIT = r"(?<=\])(?P<split>\()"
+_TOKEN_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_DEF}|{_FILE}|{_SPLIT}|{_MODEL_LINK}|\[(?P<numbers>{_NUMBERS})\]")
+_HOLD_LINKS = re.compile(
+    rf"{_HOLD.pattern}| ?\(?!?(?:\[(?:{_LINK_TEXT}|\[(?:{_NUMBER}\]?)?)(?:\](?:{_LINK_DEST_START})?)?)?\Z"
+    rf"| ?\(?(?i:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/{_BARE_URL_START})?)?)?)?)?)?)?)\Z"
+    rf"| ?\(?(?<![A-Za-z0-9./:-])(?i:w(?:w(?:w(?:\.{_BARE_URL_START})?)?)?)\Z"
+    rf"| ?\(?<(?:[A-Za-z][A-Za-z0-9+.-]{{0,31}}(?::{_AUTOLINK_REST}>?)?|/(?:/{_AUTOLINK_REST}>?)?)?\Z"
+    rf"|{_DEF_START}"
+)
+# A hold, or a token whose text a hold cannot start in: a title or a line of a link may look like one.
+_HOLD_OR_TOKEN = re.compile(rf"(?P<held>{_HOLD_LINKS.pattern})|{_TOKEN_LINKS.pattern}")
+# How far past a hold a definition looks to see whether text follows it on its line.
+_LOOKAHEAD = 258
 _BARE_URLS = re.compile(rf"{_BARE_URL}|{_WWW_URL}")
 # A renderer may not read code where we do, so links are checked in code too; code only keeps [N] as text.
-_MODEL_LINKS = re.compile(_MODEL_LINK)
+_MODEL_LINKS = re.compile(rf"{_DEF}|{_SPLIT}|{_MODEL_LINK}")
 # Link text that is only a number, likely a copied marker; the citation shows its source instead.
 _NUMBER_TEXT = re.compile(r"\[?[0-9]{1,4}\]?")
 # Trailing characters a bare URL leaves to the sentence, as GitHub's autolinks do.
@@ -149,7 +188,9 @@ _MARKDOWN_AFTER = frozenset("*_~<")
 # a model link.
 _CODE_END = {1: r"(?<!`)`(?!`)|\n", 2: r"(?<!`)``(?!`)|\n", 3: r"(?<!`)`{3,}"}
 _CODE = {n: re.compile(rf"(?:{end})|{_FILE}") for n, end in _CODE_END.items()}
-_CODE_LINKS = {n: re.compile(rf"(?P<ticks>{end})|{_FILE}|{_MODEL_LINK}") for n, end in _CODE_END.items()}
+_CODE_LINKS = {
+    n: re.compile(rf"(?P<ticks>{end})|{_DEF}|{_FILE}|{_SPLIT}|{_MODEL_LINK}") for n, end in _CODE_END.items()
+}
 
 
 def valid_url(url: object) -> str | None:
@@ -309,17 +350,21 @@ class CitationRegistry:
 
         def add(*pieces: str) -> None:
             for piece in filter(None, pieces):
-                if len(out) == removed and _joins(out[-1][-1] if out else "", piece[0]):
-                    out.append(" ")
+                if len(out) == removed and (separator := _separator(out[-1][-1] if out else "", piece[0])):
+                    out.append(separator)
                 out.append(piece)
 
         while match := _MODEL_LINKS.search(text, i):
             add(text[i : match.start()])
             i = match.end()
+            if match["split"]:
+                add(" (")
+                continue
+            add(match["def_prefix"])
             source, link_text, trailing = _link_parts(match, self)
             if source is None:
                 kept = f"({link_text})" if link_text and match["lparen"] else link_text
-                removed = len(out) if kept else removed
+                removed = len(out)
                 add(match["space"] if kept else "", kept)
             else:
                 out.extend(filter(None, [match["space"], link_text if _shows_text(link_text, source) else ""]))
@@ -330,7 +375,7 @@ class CitationRegistry:
                 out.append(f"[{self.numbers[source.url]}]")
                 number_end = len(out)
             add(trailing)
-            removed = len(out) if source is None else -1
+            removed = len(out)  # a number ends in "]" too
         add(text[i:])
         return "".join(out)
 
@@ -460,12 +505,23 @@ def _link_parts(match: re.Match[str], registry: CitationRegistry) -> tuple[WebSo
     text = _BARE_URLS.sub("", match["link_text"] or "").strip()
     text = "" if _NUMBER_TEXT.fullmatch(text) else text
     if not match["bare"]:
-        return registry.cited_url(match["dest"] or match["auto"]), text, ""
+        url = next(filter(None, (match[g] for g in ("dest", "angle", "auto", "def_dest", "def_angle"))), "")
+        return registry.cited_url(url), text, ""
     bare = match["bare"]
-    schemes = ("https://", "http://") if bare[:1] in "wW" else ("",)
-    (source, url), scheme = max(((registry.cited_bare_url(s + bare), s) for s in schemes), key=lambda n: bool(n[0][0]))
+    for scheme in ("https://", "http://") if bare[:1] in "wW" else ("",):
+        source, url = registry.cited_bare_url(scheme + bare)
+        if source is not None:
+            break
     # In parentheses the URL is all there is; punctuation before ")" is not the sentence's.
     return source, text, "" if match["lparen"] else bare[len(url) - len(scheme) :]
+
+
+def _separator(before: str, after: str) -> str:
+    """What keeps the characters on either side of removed text apart: an escape for a "[" that may now start a
+    line's reference definition, a space where they would join, else nothing."""
+    if after == "[" and (not before or before in _DEF_PREFIX_CHARS + "\r\n"):
+        return "\\"
+    return " " if _joins(before, after) else ""
 
 
 def _joins(before: str, after: str) -> bool:
@@ -535,7 +591,7 @@ class CitationRewriter:
         self._links = 0
         # Where text was removed in the output, so _emit keeps what was on either side of it apart.
         self._removed = -1
-        self._token, self._hold = (_TOKEN, _HOLD) if sources is None else (_TOKEN_LINKS, _HOLD_LINKS)
+        self._token, self._hold = (_TOKEN, _HOLD) if sources is None else (_TOKEN_LINKS, _HOLD_OR_TOKEN)
         self._code_token = _CODE if sources is None else _CODE_LINKS
 
     @property
@@ -546,6 +602,8 @@ class CitationRewriter:
         """Return the text that became final, and the index in annotations of the first one it completed."""
         self._buf += delta
         hold = self._hold.search(self._buf, self._start)
+        while hold and self._sources is not None and hold["held"] is None:
+            hold = self._hold.search(self._buf, hold.end())
         return self._rewrite(hold.start() if hold else len(self._buf))
 
     def finish(self) -> tuple[str, int]:
@@ -561,9 +619,10 @@ class CitationRewriter:
     def _rewrite(self, end: int) -> tuple[str, int]:
         first_out, first_annotation = len(self._out), len(self.annotations)
         buf, i = self._buf, self._start
+        stop = end if self._sources is None else min(end + _LOOKAHEAD, len(buf))
         while i < end:
-            match = (self._code_token[self._code] if self._code else self._token).search(buf, i, end)
-            if match is None:
+            match = (self._code_token[self._code] if self._code else self._token).search(buf, i, stop)
+            if match is None or match.start() >= end:
                 self._emit(buf[i:end])
                 break
             self._emit(buf[i : match.start()])
@@ -577,9 +636,12 @@ class CitationRewriter:
             elif not self._code and match["ticks"]:
                 self._code = min(len(match["ticks"]), 3)
                 self._emit(match[0])
+            elif match["split"]:
+                self._emit(" (")
             else:
                 self._model_link(match)
             i = match.end()
+        end = max(end, i)
         keep = max(end - 1, 0)
         self._buf, self._start, self._offset = buf[keep:], end - keep, self._offset + keep
         return "".join(self._out[first_out:]), first_annotation
@@ -643,6 +705,7 @@ class CitationRewriter:
         that is only a URL or the source's domain is dropped."""
         assert self._sources is not None  # links are only tokens when web citations are on
         source, text, trailing = _link_parts(match, self._sources)
+        self._emit(match["def_prefix"] or "")
         if source is not None and self._links < _MAX_LINKS:
             self._emit(match["space"] or "")
             if _shows_text(text, source):
@@ -653,8 +716,7 @@ class CitationRewriter:
             self._emit(trailing)
             return
         kept = f"({text})" if text and match["lparen"] else text
-        if kept:
-            self._removed = self._out_len
+        self._removed = self._out_len  # also before a bare URL's trailing punctuation
         self._emit(f"{match['space'] or ''}{kept}" if kept else "")
         self._emit(trailing)
         self._removed = self._out_len
@@ -675,8 +737,8 @@ class CitationRewriter:
         if text:
             if self._removed == self._out_len:
                 self._removed = -1
-                if _joins(self._tail[-1:], text[0]):
-                    self._emit(" ")
+                if separator := _separator(self._tail[-1:], text[0]):
+                    self._emit(separator)
             self._out.append(text)
             self._out_len += len(text)
             self._tail = (self._tail + text)[-2:]

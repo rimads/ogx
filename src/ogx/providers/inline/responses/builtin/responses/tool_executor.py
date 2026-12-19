@@ -10,6 +10,7 @@ import os
 import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from opentelemetry import trace
@@ -262,6 +263,46 @@ def show_replayed_web_calls(
         messages[i] = message.model_copy(update={"content": _wrap_untrusted_tool_output(shown)})
 
 
+def parse_tool_arguments(arguments: str | None) -> tuple[dict[str, Any], Exception | None]:
+    """Parse a call's JSON arguments, returning the parse error instead of raising it.
+
+    Malformed arguments are common with small/local models and provider streaming bugs. The error is fed
+    back to the model as the call's tool message, so it can retry, instead of failing the whole response.
+    """
+    if not arguments:
+        return {}, None
+    try:
+        parsed_args = json.loads(arguments)
+    except json.JSONDecodeError as e:
+        return {}, ValueError(f"Failed to parse tool call arguments as a JSON object: {e}")
+    if not isinstance(parsed_args, dict):
+        return {}, ValueError(
+            f"Failed to parse tool call arguments as a JSON object: expected a JSON object, got {type(parsed_args).__name__}"
+        )
+    return parsed_args, None
+
+
+def tool_result_has_error(error_exc: Exception | None, result: Any) -> bool:
+    return bool(
+        error_exc
+        or (
+            result
+            and (
+                ((error_code := getattr(result, "error_code", None)) and error_code > 0)
+                or getattr(result, "error_message", None)
+            )
+        )
+    )
+
+
+@dataclass
+class StartedToolCall:
+    """A call whose network part already runs as a task; the task returns _execute_tool's result or its exception."""
+
+    kwargs: dict[str, Any]
+    task: asyncio.Task[tuple[Exception | None, Any] | Exception]
+
+
 class ToolExecutor:
     """Executes tool calls including file search, web search, MCP, and function tools."""
 
@@ -294,7 +335,9 @@ class ToolExecutor:
         output_index: int,
         item_id: str,
         mcp_tool_to_server: dict[str, OpenAIResponseInputToolMCP] | None = None,
+        started: StartedToolCall | None = None,
     ) -> AsyncIterator[ToolExecutionResult]:
+        """Run one tool call, or finish one whose execution was already started as a task."""
         tool_call_id = tool_call.id
         function = tool_call.function
 
@@ -302,28 +345,10 @@ class ToolExecutor:
             yield ToolExecutionResult(sequence_number=sequence_number)
             return
 
-        # Malformed arguments are common with small/local models (truncated strings,
-        # trailing commas) and have repeatedly turned up via provider-specific streaming
-        # bugs too. Parsed here, outside _execute_tool's try/except, so a bad parse can
-        # still produce a tool-message error fed back to the model (via error_exc below)
-        # instead of crashing the whole response -- the model gets a chance to retry with
-        # corrected arguments on the next inference iteration, bounded by the loop's
-        # existing max_infer_iters, the same as any other tool execution failure.
-        tool_kwargs: dict[str, Any] = {}
-        parse_error: Exception | None = None
-        if function.arguments:
-            try:
-                parsed_args = json.loads(function.arguments)
-            except json.JSONDecodeError as e:
-                parse_error = ValueError(f"Failed to parse tool call arguments as a JSON object: {e}")
-            else:
-                if isinstance(parsed_args, dict):
-                    tool_kwargs = parsed_args
-                else:
-                    parse_error = ValueError(
-                        "Failed to parse tool call arguments as a JSON object: expected a JSON object, "
-                        f"got {type(parsed_args).__name__}"
-                    )
+        if started is not None:
+            tool_kwargs, parse_error = started.kwargs, None
+        else:
+            tool_kwargs, parse_error = parse_tool_arguments(function.arguments)
 
         # Emit progress events for tool execution start
         async for event_result in self._emit_progress_events(
@@ -335,6 +360,12 @@ class ToolExecutor:
         if parse_error is not None:
             error_exc: Exception | None = parse_error
             result: Any = None
+        elif started is not None:
+            # Shielded so a cancelled consumer cancels the round's calls together, not this one first.
+            outcome = await asyncio.shield(started.task)
+            if isinstance(outcome, Exception):
+                raise outcome
+            error_exc, result = outcome
         else:
             # Execute the actual tool call
             error_exc, result = await self._execute_tool(
@@ -342,16 +373,7 @@ class ToolExecutor:
             )
 
         # Emit completion events for tool execution
-        has_error = bool(
-            error_exc
-            or (
-                result
-                and (
-                    ((error_code := getattr(result, "error_code", None)) and error_code > 0)
-                    or getattr(result, "error_message", None)
-                )
-            )
-        )
+        has_error = tool_result_has_error(error_exc, result)
         async for event_result in self._emit_completion_events(
             function.name, ctx, sequence_number, output_index, item_id, has_error, mcp_tool_to_server
         ):

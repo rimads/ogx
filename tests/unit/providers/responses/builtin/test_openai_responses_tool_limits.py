@@ -6,8 +6,7 @@
 
 import asyncio
 import time
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -24,7 +23,6 @@ from ogx_api.openai_responses import (
     OpenAIResponseToolLimitReached,
 )
 from ogx_api.responses.models import CreateResponseRequest
-from ogx_api.tools import ListToolDefsResponse, ToolDef, ToolInvocationResult
 from tests.unit.providers.responses.builtin.test_openai_responses_agent import _offered_tool_names
 from tests.unit.providers.responses.builtin.test_openai_responses_agent_capped import (
     _ANSWER,
@@ -36,21 +34,6 @@ from tests.unit.providers.responses.builtin.test_openai_responses_agent_capped i
 _CALC_URL = "http://calc.example.com/mcp/calc"
 _PAGE = ("web_search", '{"url":"https://example.com/a"}')
 _FIND = ("web_search", '{"url":"https://example.com/a","query":"price"}')
-
-
-@pytest.fixture
-def calc_server(openai_responses_impl, web_search_tool):
-    """A calc MCP server under a trusted prefix and listed as soft-fail, next to the tool runtime web_search."""
-    openai_responses_impl.soft_fail_mcp_labels = ["calc"]
-    openai_responses_impl.tool_executor.trusted_mcp_url_prefixes = ["http://calc.example.com/mcp/"]
-    list_patch = patch("ogx.providers.inline.responses.builtin.responses.streaming.list_mcp_tools")
-    invoke_patch = patch("ogx.providers.utils.tools.mcp.invoke_mcp_tool", new_callable=AsyncMock)
-    with list_patch as mock_list, invoke_patch as mock_invoke:
-        mock_list.return_value = ListToolDefsResponse(
-            data=[ToolDef(name="run_calculator", description="Run a calculator", input_schema={})]
-        )
-        mock_invoke.return_value = ToolInvocationResult(content="42")
-        yield SimpleNamespace(list=mock_list, invoke=mock_invoke)
 
 
 async def _create_with_calc(

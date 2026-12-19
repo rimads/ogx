@@ -4,14 +4,15 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
-import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Any, cast
 
 from openai.types.chat import ChatCompletionToolParam
 from pydantic import BaseModel, ConfigDict
 
 from ogx_api import (
+    InvalidParameterError,
     OpenAIAssistantMessageParam,
     OpenAIChatCompletionToolCall,
     OpenAIFinishReason,
@@ -51,13 +52,55 @@ class AssistantMessageWithReasoning(OpenAIAssistantMessageParam):
     reasoning_content: str | None = None
 
 
-def _json_equal(a: str, b: str) -> bool:
-    """Compare two JSON strings by value, falling back to string comparison."""
-    try:
-        # json.loads() returns Any, so == on two Any values is also Any
-        return cast(bool, json.loads(a) == json.loads(b))
-    except (json.JSONDecodeError, TypeError):
-        return a == b
+class ResolvedApproval(BaseModel):
+    """An approval response paired with the approval request it answers."""
+
+    request: OpenAIResponseMCPApprovalRequest
+    response: OpenAIResponseMCPApprovalResponse
+
+
+def _is_model_output(item: Any) -> bool:
+    item_type = getattr(item, "type", None) or ""
+    return item_type.endswith("_call") or (item_type == "message" and getattr(item, "role", None) == "assistant")
+
+
+def resolve_approval_responses(
+    new_input: list[OpenAIResponseInput],
+    history: Sequence[Any],
+    tools: Sequence[OpenAIResponseInputTool] | None,
+) -> list[ResolvedApproval]:
+    """Pair each approval response in new_input that is still to act on with its request from history.
+
+    A response followed by model output in the same input was acted on in an earlier turn and is left out.
+    """
+    pending: dict[str, OpenAIResponseMCPApprovalResponse] = {}
+    for index, item in enumerate(new_input):
+        if isinstance(item, OpenAIResponseMCPApprovalResponse) and not any(
+            _is_model_output(later) for later in new_input[index + 1 :]
+        ):
+            pending[item.approval_request_id] = item
+    if not pending:
+        return []
+    requests = {item.id: item for item in history if isinstance(item, OpenAIResponseMCPApprovalRequest)}
+    mcp_labels = {tool.server_label for tool in tools or [] if tool.type == "mcp"}
+    resolved = []
+    for request_id, response in pending.items():
+        request = requests.get(request_id)
+        if request is None:
+            raise InvalidParameterError(
+                "input",
+                request_id,
+                "No mcp_approval_request with this id was found for the mcp_approval_response.",
+            )
+        if response.approve and request.server_label not in mcp_labels:
+            raise InvalidParameterError(
+                "tools",
+                request.server_label,
+                "The approved call needs this MCP server in tools; send the same tools as the request "
+                "that asked for approval.",
+            )
+        resolved.append(ResolvedApproval(request=request, response=response))
+    return resolved
 
 
 class ToolExecutionResult(BaseModel):
@@ -213,8 +256,8 @@ class ChatCompletionContext(BaseModel):
     tool_context: ToolContext | None
     tool_choice: OpenAIResponseInputToolChoice | None = None
     extra_body: dict | None = None
-    approval_requests: list[OpenAIResponseMCPApprovalRequest] = []
-    approval_responses: dict[str, OpenAIResponseMCPApprovalResponse] = {}
+    # Approval responses this request acts on before its first inference call
+    resolved_approvals: list[ResolvedApproval] = []
     # None when web citations are off
     citations: CitationRegistry | None = None
 
@@ -227,11 +270,11 @@ class ChatCompletionContext(BaseModel):
         top_p: float | None,
         response_format: OpenAIResponseFormatParam,
         tool_context: ToolContext,
-        inputs: list[OpenAIResponseInput] | str,
         tool_choice: OpenAIResponseInputToolChoice | None = None,
         frequency_penalty: float | None = None,
         extra_body: dict | None = None,
         citations: CitationRegistry | None = None,
+        resolved_approvals: list[ResolvedApproval] | None = None,
     ):
         super().__init__(
             model=model,
@@ -245,22 +288,8 @@ class ChatCompletionContext(BaseModel):
             tool_choice=tool_choice,
             extra_body=extra_body,
             citations=citations,
+            resolved_approvals=resolved_approvals or [],
         )
-        if not isinstance(inputs, str):
-            self.approval_requests = [input for input in inputs if input.type == "mcp_approval_request"]
-            self.approval_responses = {
-                input.approval_request_id: input for input in inputs if input.type == "mcp_approval_response"
-            }
-
-    def approval_response(self, tool_name: str, arguments: str) -> OpenAIResponseMCPApprovalResponse | None:
-        request = self._approval_request(tool_name, arguments)
-        return self.approval_responses.get(request.id, None) if request else None
-
-    def _approval_request(self, tool_name: str, arguments: str) -> OpenAIResponseMCPApprovalRequest | None:
-        for request in self.approval_requests:
-            if request.name == tool_name and _json_equal(request.arguments, arguments):
-                return request
-        return None
 
     def available_tools(self) -> list[OpenAIResponseTool]:
         if not self.tool_context:

@@ -40,6 +40,7 @@ from ogx_api import (
     OpenAIChatCompletionRequestWithExtraBody,
     OpenAIChatCompletionResponseMessage,
     OpenAIChatCompletionToolCall,
+    OpenAIChatCompletionToolCallFunction,
     OpenAIChatCompletionToolChoice,
     OpenAIChatCompletionToolChoiceAllowedTools,
     OpenAIChatCompletionToolChoiceCustomTool,
@@ -687,6 +688,8 @@ class StreamingResponseOrchestrator:
                 chat_tool_choice = processed_tool_choice.model_dump()
 
         messages: list[OpenAIMessageParam] = self.ctx.messages.copy()
+        async for stream_event in self._act_on_approval_responses(messages, output_messages, allowed_tool_names):
+            yield stream_event
         inference_succeeded = False
         context_length_exhausted = False
         for _ in range(self.max_infer_iters):
@@ -1464,23 +1467,10 @@ class StreamingResponseOrchestrator:
                             has_hallucinated_retries = True
                     else:
                         if self._approval_required(tool_call.function.name):
-                            approval_response = self.ctx.approval_response(
-                                tool_call.function.name, tool_call.function.arguments
-                            )
-                            if approval_response:
-                                if approval_response.approve:
-                                    logger.info(
-                                        "Approval granted for on", id=tool_call.id, name=tool_call.function.name
-                                    )
-                                    non_function_tool_calls.append(tool_call)
-                                    executed_tool_calls.append(tool_call)
-                                else:
-                                    logger.info("Approval denied", id=tool_call.id, name=tool_call.function.name)
-                                    has_deferred_or_denied = True
-                            else:
-                                logger.info("Requesting approval for on", id=tool_call.id, name=tool_call.function.name)
-                                approvals.append(tool_call)
-                                has_deferred_or_denied = True
+                            # An approval covers the one call it was given for, which ran before inference.
+                            logger.info("Requesting approval for on", id=tool_call.id, name=tool_call.function.name)
+                            approvals.append(tool_call)
+                            has_deferred_or_denied = True
                         else:
                             non_function_tool_calls.append(tool_call)
                             executed_tool_calls.append(tool_call)
@@ -2143,11 +2133,17 @@ class StreamingResponseOrchestrator:
         self,
         function_tool_calls: list,
         non_function_tool_calls: list,
-        completion_result_data: ChatCompletionResult,
+        completion_result_data: ChatCompletionResult | None,
         output_messages: list[OpenAIResponseOutput],
         next_turn_messages: list,
+        approval_request_id: str | None = None,
     ) -> AsyncIterator[OpenAIResponseObjectStream]:
-        """Coordinate execution of both function and non-function tool calls."""
+        """Coordinate execution of both function and non-function tool calls.
+
+        completion_result_data is None and approval_request_id set for a call that an approval response released.
+        """
+        tool_call_item_ids = completion_result_data.tool_call_item_ids if completion_result_data else {}
+        response_tool_calls = completion_result_data.tool_calls if completion_result_data else {}
         # Execute non-function tool calls
         for tool_call in non_function_tool_calls:
             limit_key = self._tool_limit_key(tool_call.function.name, tool_call.function.arguments)
@@ -2182,8 +2178,8 @@ class StreamingResponseOrchestrator:
 
             # Find the item_id for this tool call
             matching_item_id = None
-            for index, item_id in completion_result_data.tool_call_item_ids.items():
-                response_tool_call = completion_result_data.tool_calls.get(index)
+            for index, item_id in tool_call_item_ids.items():
+                response_tool_call = response_tool_calls.get(index)
                 if response_tool_call and response_tool_call.id == tool_call.id:
                     matching_item_id = item_id
                     break
@@ -2199,6 +2195,7 @@ class StreamingResponseOrchestrator:
                     name=tool_call.function.name,
                     id=matching_item_id,
                     server_label=self.mcp_tool_to_server[tool_call.function.name].server_label,
+                    approval_request_id=approval_request_id,
                 )
             elif tool_call.function.name == "web_search":
                 item = OpenAIResponseOutputMessageWebSearchToolCall(
@@ -2245,6 +2242,8 @@ class StreamingResponseOrchestrator:
                         self.citation_files.update(result.citation_files)
 
             if tool_call_log:
+                if isinstance(tool_call_log, OpenAIResponseOutputMessageMCPCall):
+                    tool_call_log.approval_request_id = approval_request_id
                 output_messages.append(tool_call_log)
 
                 # Emit output_item.done event for completed non-function tool call
@@ -2269,8 +2268,8 @@ class StreamingResponseOrchestrator:
         for tool_call in function_tool_calls:
             # Find the item_id for this tool call from our tracking dictionary
             matching_item_id = None
-            for index, item_id in completion_result_data.tool_call_item_ids.items():
-                response_tool_call = completion_result_data.tool_calls.get(index)
+            for index, item_id in tool_call_item_ids.items():
+                response_tool_call = response_tool_calls.get(index)
                 if response_tool_call and response_tool_call.id == tool_call.id:
                     matching_item_id = item_id
                     break
@@ -2583,6 +2582,50 @@ class StreamingResponseOrchestrator:
                     self.ctx.tool_context.tools_to_process, output_messages
                 ):
                     yield stream_event
+
+    async def _act_on_approval_responses(
+        self,
+        messages: list[OpenAIMessageParam],
+        output_messages: list[OpenAIResponseOutput],
+        allowed_tool_names: set[str] | None,
+    ) -> AsyncIterator[OpenAIResponseObjectStream]:
+        """Run each approved call as it was approved and tell the model about each denied one.
+
+        The model never saw these calls: the turn that asked for approval left them out of the history.
+        """
+        for approval in self.ctx.resolved_approvals:
+            request, response = approval.request, approval.response
+            call_id = f"call_{uuid.uuid4().hex[:24]}"
+            tool_call = OpenAIChatCompletionToolCall(
+                index=0,
+                id=call_id,
+                function=OpenAIChatCompletionToolCallFunction(name=request.name, arguments=request.arguments),
+            )
+            messages.append(OpenAIAssistantMessageParam(tool_calls=self._history_tool_calls([tool_call])))
+            server = self.mcp_tool_to_server.get(request.name)
+            if not response.approve:
+                logger.info("Approval denied", approval_request_id=request.id, name=request.name)
+                reason = f" Reason given: {response.reason}" if response.reason else ""
+                content = f"Tool call not run: the user denied approval for it.{reason}"
+            elif (
+                server is None
+                or server.server_label != request.server_label
+                or (allowed_tool_names is not None and request.name not in allowed_tool_names)
+            ):
+                logger.warning(
+                    "Approved tool is not offered in this response; not running it",
+                    approval_request_id=request.id,
+                    name=request.name,
+                )
+                content = f"Tool call not run: the tool '{request.name}' is not available in this response."
+            else:
+                logger.info("Approval granted; running the approved call", approval_request_id=request.id)
+                async for stream_event in self._coordinate_tool_execution(
+                    [], [tool_call], None, output_messages, messages, approval_request_id=request.id
+                ):
+                    yield stream_event
+                continue
+            messages.append(OpenAIToolMessageParam(tool_call_id=call_id, content=content))
 
     def _approval_required(self, tool_name: str) -> bool:
         if tool_name not in self.mcp_tool_to_server:

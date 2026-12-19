@@ -3054,6 +3054,10 @@ components:
           anyOf:
           - type: string
           - type: 'null'
+        approval_request_id:
+          anyOf:
+          - type: string
+          - type: 'null'
       type: object
       required:
       - id

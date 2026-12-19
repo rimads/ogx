@@ -97,7 +97,7 @@ from .citations import CitationRegistry
 from .memory import resolve_memory_context, resolve_memory_owner_id, write_conversation_memory
 from .streaming import StreamingResponseOrchestrator, without_tool_limits
 from .tool_executor import ToolExecutor, show_replayed_web_calls
-from .types import ChatCompletionContext, ToolContext
+from .types import ChatCompletionContext, ResolvedApproval, ToolContext, resolve_approval_responses
 from .utils import (
     APPROX_CHARS_PER_TOKEN,
     convert_response_content_to_chat_content,
@@ -432,6 +432,21 @@ class OpenAIResponsesImpl:
             citations.replay(input, stored=False)
 
         return all_input, messages, tool_context, previous_usage, inherited_skills, citations
+
+    async def _resolve_approvals(self, request: CreateResponseRequest) -> list[ResolvedApproval]:
+        """The approval responses this request acts on, each with its request; a 400 when one has no request."""
+        if isinstance(request.input, str) or not any(item.type == "mcp_approval_response" for item in request.input):
+            return []
+        history: list = []
+        if request.previous_response_id:
+            previous = await self.responses_store.get_response_object(request.previous_response_id)
+            history = [*previous.input, *previous.output]
+        elif request.conversation:
+            first_page = await self.conversations_api.list_items(
+                ListItemsRequest(conversation_id=request.conversation, order="asc")
+            )
+            history = await self._all_conversation_items(request.conversation, first_page)
+        return resolve_approval_responses(request.input, [*history, *request.input], request.tools)
 
     async def _all_conversation_items(
         self, conversation_id: str, first_page: ConversationItemList
@@ -1020,6 +1035,9 @@ class OpenAIResponsesImpl:
         if max_tool_calls is not None and max_tool_calls < 1:
             raise ValueError(f"Invalid {max_tool_calls=}; should be >= 1")
 
+        # Here so an approval response without its request is a 400 before any stream starts.
+        await self._resolve_approvals(request)
+
         # Handle background mode
         if request.background:
             response_id = f"resp_{uuid.uuid4()}"
@@ -1412,9 +1430,9 @@ class OpenAIResponsesImpl:
             frequency_penalty=request.frequency_penalty,
             response_format=response_format,
             tool_context=tool_context,
-            inputs=all_input,
             extra_body=extra_body,
             citations=citations,
+            resolved_approvals=await self._resolve_approvals(request),
         )
 
         # Create orchestrator and delegate streaming logic

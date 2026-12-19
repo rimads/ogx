@@ -958,6 +958,8 @@ class StreamingResponseOrchestrator:
                     # This is especially important when "auto" was used as input
                     self.service_tier = completion_result_data.service_tier
                 current_response = self._build_chat_completion(completion_result_data)
+                if force_answer:
+                    self._drop_server_calls(current_response)
                 (
                     function_tool_calls,
                     non_function_tool_calls,
@@ -1270,6 +1272,25 @@ class StreamingResponseOrchestrator:
     def _is_server_side_tool(self, name: str | None) -> bool:
         """Whether a chat tool name is a server-executed built-in or MCP tool."""
         return name in _SERVER_SIDE_BUILTIN_TOOL_NAMES or name in self.mcp_tool_to_server
+
+    def _drop_server_calls(self, response: OpenAIChatCompletion) -> None:
+        """On the answer turn, drop calls the server would run; calls for the caller's functions stay."""
+        response_tools = self.ctx.response_tools or []
+        has_client_tools = any(t.type == "function" or (t.type == "namespace" and t.tools) for t in response_tools)
+        for choice in response.choices:
+            calls = choice.message.tool_calls or []
+            kept = [call for call in calls if self._is_client_call(call, response_tools, has_client_tools)]
+            if len(kept) < len(calls):
+                logger.info("Dropping server-side tool calls on the answer turn", dropped=len(calls) - len(kept))
+                choice.message.tool_calls = kept or None
+
+    def _is_client_call(self, call: Any, response_tools: list, has_client_tools: bool) -> bool:
+        """Whether _separate_tool_calls would return this call to the caller instead of running it."""
+        if not isinstance(call, OpenAIChatCompletionToolCall) or call.function is None:
+            return True
+        if is_function_tool_call(call, response_tools):
+            return True
+        return has_client_tools and not self._is_server_side_tool(call.function.name)
 
     def _function_tool_names(self) -> set[str]:
         """Chat-layer names that is_function_tool_call routes to a user function tool."""

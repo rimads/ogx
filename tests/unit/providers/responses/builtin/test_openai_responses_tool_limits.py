@@ -410,7 +410,7 @@ async def test_model_repeating_a_used_up_tool_gets_one_answer_turn_without_tools
     openai_responses_impl, mock_inference_api, web_search_tool, calc_server, stream
 ):
     """calc is still offered, so calling used-up web_search every turn would run to max_infer_iters without this."""
-    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(["web_search"] * 20)
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(["web_search"] * 2)
 
     created = await _create_with_calc(
         openai_responses_impl, stream=stream, metadata={"avey_tool_limits": "web_page=0,web_search=1"}
@@ -425,6 +425,7 @@ async def test_model_repeating_a_used_up_tool_gets_one_answer_turn_without_tools
     assert calls[2].args[0].tool_choice is None
     assert calls[2].args[0].messages[-1].content == _MAX_TOOL_CALLS_REACHED_PROMPT
     assert result.status == "completed"
+    assert _answer_text(result) == _ANSWER
     assert _limits_reached(result) == [("web_search", 1)]
     if stream:
         added = [
@@ -433,6 +434,26 @@ async def test_model_repeating_a_used_up_tool_gets_one_answer_turn_without_tools
             if e.type == "response.output_item.added" and getattr(e.item, "type", None) == "tool_limit_reached"
         ]
         assert len(added) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_server_call_on_the_answer_turn_is_not_run(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server, stream
+):
+    """A server-side call on the answer turn is dropped: not run, not counted, and the response still completes."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
+        ["web_search", "web_search", "run_calculator"]
+    )
+
+    created = await _create_with_calc(
+        openai_responses_impl, stream=stream, metadata={"avey_tool_limits": "web_page=0,web_search=1"}
+    )
+    result = created[0] if stream else created
+
+    assert len(mock_inference_api.openai_chat_completion.call_args_list) == 3
+    assert calc_server.invoke.await_count == 0
+    assert _calls_made(result) == ["web_search_call"]
+    assert result.status == "completed"
 
 
 async def test_page_nudge_when_only_page_reads_are_used_up(

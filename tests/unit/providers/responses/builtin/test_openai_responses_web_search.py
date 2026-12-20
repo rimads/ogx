@@ -123,8 +123,8 @@ async def _run_web_search(openai_responses_impl, stream):
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 @pytest.mark.parametrize(
     "action, expected_type",
-    [(_OPEN_PAGE, "open_page"), (_FIND, "find_in_page")],
-    ids=["open_page", "find_in_page"],
+    [(_OPEN_PAGE, "open_page"), (_FIND, "find")],
+    ids=["open_page", "find"],
 )
 async def test_web_search_reports_typed_action_from_provider(
     openai_responses_impl, mock_inference_api, action, expected_type, stream
@@ -137,7 +137,7 @@ async def test_web_search_reports_typed_action_from_provider(
     assert item.status == "completed"
     assert item.action.type == expected_type
     assert item.action.url == "https://example.com/a"
-    if expected_type == "find_in_page":
+    if expected_type == "find":
         assert item.action.pattern == "needle"
 
 

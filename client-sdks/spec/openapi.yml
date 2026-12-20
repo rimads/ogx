@@ -13881,13 +13881,18 @@ components:
           title: Type
           enum:
           - tool_limit_reached
-        tool:
+        status:
           anyOf:
           - type: string
           - type: 'null'
-        limit:
+          default: completed
+        name:
           anyOf:
-          - type: integer
+          - type: string
+          - type: 'null'
+        arguments:
+          anyOf:
+          - type: string
           - type: 'null'
       type: object
       required:
@@ -14801,9 +14806,11 @@ components:
       properties:
         type:
           type: string
-          title: Type
           enum:
+          - find
           - find_in_page
+          title: Type
+          default: find
         url:
           type: string
           title: Url

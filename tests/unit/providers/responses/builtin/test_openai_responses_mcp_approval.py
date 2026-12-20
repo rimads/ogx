@@ -4,6 +4,8 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
+import json
+
 import pytest
 
 from ogx.providers.utils.responses.responses_store import _OpenAIResponseObjectWithInputAndMessages
@@ -262,7 +264,9 @@ async def test_two_approvals_past_a_tool_limit_run_one_call(
 
     assert calc_server.invoke.await_count == 1
     assert [call.approval_request_id for call in _mcp_calls(result)] == [request.id]
-    assert [(item.tool, item.limit) for item in result.output if item.type == "tool_limit_reached"] == [("calc", 1)]
+    assert [
+        (item.name, json.loads(item.arguments)["limit"]) for item in result.output if item.type == "tool_limit_reached"
+    ] == [("calc", 1)]
     told = _tool_messages(mock_inference_api.openai_chat_completion.call_args_list[0])
     assert [("calc call limit (1)" in m.content) for m in told] == [False, True]
 

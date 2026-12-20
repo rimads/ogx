@@ -65,7 +65,7 @@ def _model_links(chunks: list[str], shown: bool = True):
             f"- ([cdc.gov]({CDC})) CDC — RSV vaccine clinical guidance for adults: {CDC}",
             f"- {_link(CDC, 'cdc.gov')} CDC — RSV vaccine clinical guidance for adults: {_link(CDC, 'cdc.gov')}",
             [CDC, CDC],
-            "- (cdc.gov) CDC — RSV vaccine clinical guidance for adults:",
+            "- (cdc.gov) CDC — RSV vaccine clinical guidance for adults: cdc.gov",
         ),
     ],
 )

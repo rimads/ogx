@@ -1420,6 +1420,7 @@ class OpenAIResponsesImpl:
             # After compaction, which converts the history again.
             show_replayed_web_calls(all_input, messages, citations)
             citations.mark_listed(messages)
+            citations.note_given(messages)
 
         ctx = ChatCompletionContext(
             model=request.model,

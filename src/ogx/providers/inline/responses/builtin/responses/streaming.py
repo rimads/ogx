@@ -131,6 +131,7 @@ from ogx_api import (
 from ogx_api.inference import ServiceTier
 
 from .citations import CitationRewriter
+from .reply_rules import with_reply_rules
 from .tool_executor import StartedToolCall, parse_tool_arguments
 from .truncation import build_turn_groups as _build_turn_groups
 from .truncation import drop_oldest_turn
@@ -463,6 +464,7 @@ class StreamingResponseOrchestrator:
         max_tool_calls: int | None = None,
         soft_fail_mcp_labels: list[str] | None = None,
         soft_fail_mcp_list_timeout_seconds: float = 5.0,
+        reply_rules: bool = False,
         reasoning: OpenAIResponseReasoning | None = None,
         max_output_tokens: int | None = None,
         service_tier: ServiceTier | None = None,
@@ -500,6 +502,8 @@ class StreamingResponseOrchestrator:
         # MCP servers left out, instead of failing the response, when their tools cannot be listed
         self.soft_fail_mcp_labels = set(soft_fail_mcp_labels or [])
         self.soft_fail_mcp_list_timeout_seconds = soft_fail_mcp_list_timeout_seconds
+        # Whether each inference call ends with REPLY_RULES
+        self.reply_rules = reply_rules
         # Per-tool call limits from the request's metadata, kept out of the metadata it returns
         self.tool_limits = parse_tool_limits((metadata or {}).get(TOOL_LIMITS_METADATA_KEY))
         self.tool_calls_by_key: dict[str, int] = {}
@@ -960,6 +964,11 @@ class StreamingResponseOrchestrator:
                         else (_MAX_TOOL_CALLS_REACHED_PROMPT, _MAX_TOOL_CALLS_RETRY_PROMPT)
                     )
                     request_messages = [*cited_messages, OpenAIUserMessageParam(content=reached_prompt)]
+                # Last, so the rules end the prompt; request-only like the citation instruction.
+                retry_messages = [*cited_messages, OpenAIUserMessageParam(content=retry_prompt)]
+                if self.reply_rules:
+                    request_messages = with_reply_rules(request_messages)
+                    retry_messages = with_reply_rules(retry_messages)
 
                 logprobs = (
                     True
@@ -1001,13 +1010,7 @@ class StreamingResponseOrchestrator:
                     **(self.extra_body or {}),
                 )
                 # Copy before the first call: the router mutates params.model.
-                retry_params = (
-                    params.model_copy(
-                        update={"messages": [*cited_messages, OpenAIUserMessageParam(content=retry_prompt)]}
-                    )
-                    if tools_dropped
-                    else None
-                )
+                retry_params = params.model_copy(update={"messages": retry_messages}) if tools_dropped else None
                 completion_result = await self._create_chat_completion(params)
                 if retry_params is not None:
                     # Some models still answer a tool-less call with tool-call text; don't stream that.

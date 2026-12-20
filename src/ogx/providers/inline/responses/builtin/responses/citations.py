@@ -6,19 +6,19 @@
 
 """Citations in Responses answers.
 
-web_search results are listed to the model as `[N] url`, numbered across the conversation. The model
-cites `[N]`, and CitationRewriter replaces each cited number with ` ([domain](url))` and a url_citation spanning
-that link. file_search keeps its `<|file-id|>` markers, which the same pass removes and turns into file_citations.
+web_search results and the pages the model reads are listed to it as `[N] url`, numbered across the conversation.
+The model cites `[N]`, and CitationRewriter replaces each cited number with ` ([domain](url))` and a url_citation
+spanning that link. file_search keeps its `<|file-id|>` markers, which the same pass removes and turns into
+file_citations.
 """
 
 import ipaddress
-import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 from unicodedata import category, normalize
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from ogx_api import (
     OpenAIChatCompletionContentPartTextParam,
@@ -136,6 +136,13 @@ _HISTORY_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_MODEL_LINK}")
 _NUMBER_TEXT = re.compile(r"\[?[0-9]{1,4}\]?")
 # Trailing characters a bare URL leaves to the sentence, as GitHub's autolinks do.
 _URL_TRAILING = ".,:;!?*_~'\""
+# How many of them are tried as the URL's own end, so a long run of them stays cheap.
+_MAX_TRAILING_TRIED = 8
+# URLs from the user's and the operator's messages that links may name, and no more of them than this.
+_MAX_GIVEN_URLS = 512
+# A line that is only a list marker, which a removed link would leave empty.
+_LIST_MARKER = re.compile(r"[-+*]|[0-9]{1,3}[.)]")
+_PLAIN_DOMAIN = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+")
 
 # What a web marker may not follow, and may not follow across whitespace (a value, as in "x = [1]"). A list
 # [N, M] must also come right after a word and a space, and end its clause, so "[1, 2] as" is text.
@@ -204,6 +211,42 @@ def link_label(url: str) -> str:
     return ".".join(part if part.isascii() else "xn--" + part.encode("punycode").decode() for part in host.split("."))
 
 
+def _match_key(url: str) -> str:
+    """url as two links to one page compare: without its scheme, default port, fragment and trailing slash, with
+    percent-escapes decoded. A URL that is not http(s) only equals itself."""
+    try:
+        parts = urlsplit(url.replace("\\&", "&"))  # "\&" as an inserted link's target writes it
+        host, port = parts.hostname or "", parts.port
+    except ValueError:
+        return url
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        return url
+    if port not in (None, 80, 443):
+        host = f"{host}:{port}"
+    return normalize("NFC", f"{host}{unquote(parts.path).rstrip('/')}?{unquote(parts.query)}")
+
+
+def _plain_domain(url: str) -> str:
+    """The domain of an http(s) URL as text no renderer links, else nothing."""
+    try:
+        label = link_label(url) if urlsplit(url).scheme.lower() in ("http", "https") else ""
+    except ValueError:
+        return ""
+    return label if _PLAIN_DOMAIN.fullmatch(label) else ""
+
+
+def _bare_keys(url: str) -> Iterator[tuple[int, str]]:
+    """Where a bare URL may end, and what it names up to there: its full length, then less some trailing
+    punctuation, then less all of it. An end whose last character changes nothing, as in a fragment, is skipped,
+    so the sentence keeps that character."""
+    shortest = len(url.rstrip(_URL_TRAILING))
+    for end in range(len(url), max(shortest, len(url) - _MAX_TRAILING_TRIED), -1):
+        key = _match_key(url[:end])
+        if key != _match_key(url[: end - 1]):
+            yield end, key
+    yield shortest, _match_key(url[:shortest])
+
+
 def sanitize_title(title: object, url: str) -> str:
     """title as one line of visible text with no marker look-alikes, else the URL's domain."""
     text = " ".join(title.split()) if isinstance(title, str) else ""
@@ -241,6 +284,9 @@ class CitationRegistry:
         self.sources: dict[int, WebSource] = {}
         self.shown = 0
         self.listed: set[int] = set()
+        # The numbers each URL names once normalised, and the normalised URLs the user or operator wrote.
+        self._named: dict[str, list[int]] = {}
+        self._given: set[str] = set()
 
     def label_chunks(self, count: int) -> int:
         """The first of the labels for one search's count chunks."""
@@ -255,12 +301,40 @@ class CitationRegistry:
         number = self.numbers.get(checked)
         if number is None:
             number = self.numbers[checked] = self.shown = self.shown + 1
+            self._named.setdefault(_match_key(checked), []).append(number)
         if listed:
             self.listed.add(number)
         if number in self.sources and self.sources[number].title != self.sources[number].label:
             return number  # the first real title stays; a domain fallback gives way to one
         self.sources[number] = WebSource.of(checked, title)
         return number
+
+    def add_page(self, url: object, title: object, asked: object = None) -> int | None:
+        """The number of a page that was read, listed like a search result. The URL the model asked for, which
+        can differ from the one read, names it too."""
+        number = self.add(url, title)
+        if number and isinstance(asked, str) and len(asked) <= _MAX_URL_CHARS:
+            named = self._named.setdefault(_match_key(asked), [])
+            if number not in named:
+                named.append(number)
+        return number
+
+    def note_given(self, messages: Iterable[object]) -> None:
+        """Remember the URLs in user, system and developer messages: a link to one is not the model's invention."""
+        for message in messages:
+            if getattr(message, "role", None) not in ("user", "system", "developer"):
+                continue
+            for text in _texts(getattr(message, "content", None)):
+                for found in _BARE_URLS.finditer(text):
+                    if len(self._given) >= _MAX_GIVEN_URLS:
+                        return
+                    self._given.add(_match_key(found[0].rstrip(_URL_TRAILING)))
+
+    def given(self, match: re.Match[str]) -> bool:
+        """Whether a model-written link names a URL the user or operator wrote."""
+        if not match["bare"]:
+            return _match_key(match["dest"] or match["auto"] or "") in self._given
+        return any(key in self._given for _, key in _bare_keys(match["bare"]))
 
     def mark_listed(self, messages: Iterable[object]) -> None:
         """Mark the numbers that the messages sent to the model list as "[N] title url"."""
@@ -318,6 +392,9 @@ class CitationRegistry:
                 out.append(match[0])
                 continue
             source, link_text, trailing = _link_parts(match, self)
+            if source is None and self.given(match):
+                out.append(match[0])
+                continue
             if source is None:
                 kept = f"({link_text})" if link_text and match["lparen"] else link_text
                 out.extend(filter(None, [match["space"] if kept else "", kept]))
@@ -342,37 +419,31 @@ class CitationRegistry:
 
         return _REPLAYED_URL_LINE.sub(numbered, text)
 
-    def shown_number(self, url: object) -> int | None:
-        """The number of url if the model was already shown it; never a new one."""
-        number = self.numbers.get(url) if isinstance(url, str) else None
-        return number if number in self.listed else None
-
     def cited(self, number: int) -> WebSource | None:
         return self.sources.get(number) if number in self.listed else None
 
     def cited_url(self, url: str) -> WebSource | None:
-        """The listed source at url, as the tool returned it or as the target of a link that cites it."""
-        return next((s for n, s in self.sources.items() if n in self.listed and url in (s.url, s.target)), None)
+        """The listed source url names: as the tool returned it, as the target of a link that cites it, or as
+        another way to write either."""
+        return self._cited_key(_match_key(url))
+
+    def _cited_key(self, key: str) -> WebSource | None:
+        return next((self.sources[n] for n in self._named.get(key, ()) if n in self.listed), None)
 
     def cited_bare_url(self, url: str) -> tuple[WebSource | None, str]:
         """The listed source a bare URL names, and the URL as it names it: url itself or url less some of its
         trailing punctuation, longest first. Else None and url less all of that punctuation."""
-        shortest = len(url.rstrip(_URL_TRAILING))
-        named = [
-            (len(candidate), source)
-            for n, source in self.sources.items()
-            if n in self.listed
-            for candidate in (source.url, source.target)
-            if shortest <= len(candidate) <= len(url) and url.startswith(candidate)
-        ]
-        length, source = max(named, key=lambda named: named[0], default=(shortest, None))
-        return source, url[:length]
+        end = 0
+        for end, key in _bare_keys(url):
+            if source := self._cited_key(key):
+                return source, url[:end]
+        return None, url[:end]
 
     def replay(self, items: Iterable[object], stored: bool) -> None:
-        """Number the sources of earlier web_search_call items, and of searches a client replays as function_call
-        items with their outputs, and the chunks of earlier file_search_call items (one result per chunk). Only
-        stored items, the server's own output, give titles, from their url_citations; a client can send any
-        title."""
+        """Number the sources and read pages of earlier web_search_call items, and of web calls a client replays as
+        function_call items with their outputs, and the chunks of earlier file_search_call items (one result per
+        chunk). Only stored items, the server's own output, give titles, from their url_citations; a client can
+        send any title."""
         items = list(items)
         titles = _url_citation_titles(items) if stored else {}
         outputs = {
@@ -380,18 +451,17 @@ class CitationRegistry:
         }
         for item in items:
             if isinstance(item, OpenAIResponseOutputMessageFunctionToolCall) and item.name in REPLAYED_WEB_CALLS:
-                # As live, a page read only shows a number a search gave its URL; number_replayed shows it.
-                if _is_page_read(item):
-                    continue
                 for url in replayed_urls(outputs.get(item.call_id)):
                     self.add(url, None, listed=False)
             elif isinstance(item, OpenAIResponseOutputMessageFileSearchToolCall):
                 self.label_chunks(len(item.results or []))
-            elif isinstance(item, OpenAIResponseOutputMessageWebSearchToolCall) and isinstance(
-                item.action, WebSearchActionSearch
-            ):
-                for source in item.action.sources or []:
-                    self.add(source.url, titles.get(source.url), listed=False)
+            elif isinstance(item, OpenAIResponseOutputMessageWebSearchToolCall):
+                if isinstance(item.action, WebSearchActionSearch):
+                    for source in item.action.sources or []:
+                        self.add(source.url, titles.get(source.url), listed=False)
+                elif item.action is not None and item.action.url and item.status == "completed":
+                    # A page that was read took a number live, in this order.
+                    self.add(item.action.url, titles.get(item.action.url), listed=False)
 
     def source_list(self, numbers: Iterable[int]) -> str:
         # Titles are in the results already; the list only pairs each number with its URL.
@@ -409,23 +479,6 @@ _PAGE_MARKER = re.compile(rf"\[(?P<numbers>{_NUMBERS})\]")
 def escape_markers(text: str) -> str:
     """text with every [N] or [N, M] it holds in fullwidth brackets, so page text cannot cite a source."""
     return _PAGE_MARKER.sub(lambda m: f"\uff3b{m['numbers']}\uff3d", text)
-
-
-def _is_page_read(call: OpenAIResponseOutputMessageFunctionToolCall) -> bool:
-    """Whether a replayed web call read a page rather than searched: web_open, or arguments with a "url"."""
-    if call.name == "web_open":
-        return True
-    arguments = _json_object(call.arguments)
-    return arguments is not None and "url" in arguments
-
-
-def _json_object(text: str) -> dict[str, Any] | None:
-    """text parsed as a JSON object, else None. Replayed arguments come from the client."""
-    try:
-        parsed = json.loads(text)
-    except (ValueError, RecursionError):  # RecursionError: deeply nested input
-        return None
-    return parsed if isinstance(parsed, dict) else None
 
 
 def replayed_urls(output: object) -> list[str]:
@@ -459,7 +512,7 @@ def _link_parts(match: re.Match[str], registry: CitationRegistry) -> tuple[WebSo
     text = _BARE_URLS.sub("", match["link_text"] or "").strip()
     text = "" if _NUMBER_TEXT.fullmatch(text) else text
     if not match["bare"]:
-        return registry.cited_url(match["dest"] or match["auto"]), text, ""
+        return registry.cited_url(match["dest"] or match["auto"] or ""), text, ""
     source, url = registry.cited_bare_url(match["bare"])
     # In parentheses the URL is all there is; punctuation before ")" is not the sentence's.
     return source, text, "" if match["lparen"] else match["bare"][len(url) :]
@@ -621,7 +674,13 @@ class CitationRewriter:
         that is only a URL or the source's domain is dropped."""
         assert self._sources is not None  # links are only tokens when web citations are on
         source, text, trailing = _link_parts(match, self._sources)
+        if source is None and self._sources.given(match):
+            self._emit(match[0])  # the user's or operator's own URL: the link stays as written
+            return
         if source is None or self._links >= _MAX_LINKS:
+            if not text and self._after_label():
+                # "Source: <url>" would be left as "Source:"; the domain stays, as text.
+                text = _plain_domain((match["dest"] or match["auto"] or match["bare"] or "").rstrip(_URL_TRAILING))
             kept = f"({text})" if text and match["lparen"] else text
             self._emit(f"{match['space'] or ''}{kept}" if kept else "")
         else:
@@ -632,6 +691,20 @@ class CitationRewriter:
                 self._emit(" ")
             self._cite(source)
         self._emit(trailing)
+
+    def _after_label(self) -> bool:
+        """Whether the output ends in a label ("Source:") or a list marker, which a removed link would leave
+        with nothing after it."""
+        tail = ""
+        for piece in reversed(self._out):
+            tail = piece + tail
+            if len(tail) >= 16:
+                break
+        whole_line = len(tail) < 16 or "\n" in tail[-16:]
+        line = tail[-16:].rsplit("\n", 1)[-1].strip()
+        if whole_line and _LIST_MARKER.fullmatch(line):
+            return True
+        return line.strip("*_").endswith((":", "\uff1a"))
 
     def _file(self, match: re.Match[str]) -> None:
         file_id = match["pipe"] or match["bracket"] or match["round"]

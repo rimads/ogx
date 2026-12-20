@@ -260,9 +260,10 @@ class WebSearchActionFind(BaseModel):
     url: str
     pattern: str
 
-    @field_validator("type", mode="before")
+    # mode="after": a before-validator is not allowed on a discriminator field.
+    @field_validator("type", mode="after")
     @classmethod
-    def _normalize_type(cls, value: Any) -> Any:
+    def _normalize_type(cls, value: str) -> str:
         return "find" if value == "find_in_page" else value
 
 
@@ -473,6 +474,8 @@ class OpenAIResponseToolLimitReached(BaseModel):
             tool, limit = data.pop("tool", None), data.pop("limit", None)
             data.setdefault("name", tool)
             if limit is not None:
+                if isinstance(limit, bool) or not isinstance(limit, int):
+                    raise ValueError("limit must be an integer")
                 data.setdefault("arguments", json.dumps({"limit": limit}))
         return data
 

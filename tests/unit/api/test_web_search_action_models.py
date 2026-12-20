@@ -5,6 +5,7 @@
 # the root directory of this source tree.
 
 import pytest
+from pydantic import BaseModel, Field
 
 from ogx_api import (
     OpenAIResponseOutputMessageWebSearchToolCall,
@@ -195,3 +196,31 @@ class TestFindActionInputTypes:
 
         assert isinstance(tool_call.action, WebSearchActionFind)
         assert tool_call.model_dump()["action"] == {"type": "find", "url": "https://example.com/page", "pattern": "p"}
+
+
+class _DiscriminatedAction(BaseModel):
+    # Mirrors downstream models that put the three actions in a discriminated union.
+    action: WebSearchActionSearch | WebSearchActionOpenPage | WebSearchActionFind = Field(discriminator="type")
+
+
+class TestFindActionInDiscriminatedUnion:
+    @pytest.mark.parametrize("action_type", ["find", "find_in_page"])
+    def test_discriminated_union_builds_and_emits_find(self, action_type):
+        model = _DiscriminatedAction.model_validate(
+            {"action": {"type": action_type, "url": "https://example.com/page", "pattern": "p"}}
+        )
+
+        assert isinstance(model.action, WebSearchActionFind)
+        assert model.action.type == "find"
+        assert model.model_dump()["action"]["type"] == "find"
+        assert '"type":"find"' in model.model_dump_json()
+
+    def test_discriminated_union_still_routes_other_actions(self):
+        model = _DiscriminatedAction.model_validate({"action": {"type": "open_page", "url": "https://example.com"}})
+
+        assert isinstance(model.action, WebSearchActionOpenPage)
+
+    def test_direct_construction_normalises(self):
+        action = WebSearchActionFind(type="find_in_page", url="https://example.com/page", pattern="p")
+
+        assert action.model_dump()["type"] == "find"

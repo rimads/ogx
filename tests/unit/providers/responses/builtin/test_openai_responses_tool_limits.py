@@ -10,6 +10,7 @@ import time
 from unittest.mock import Mock, patch
 
 import pytest
+from pydantic import ValidationError
 
 from ogx.providers.inline.responses.builtin.responses.streaming import (
     _MAX_TOOL_CALLS_REACHED_PROMPT,
@@ -536,6 +537,14 @@ def test_tool_limit_item_input_shapes(fields, expected_name, expected_arguments)
     dumped = item.model_dump()
     assert (dumped["name"], dumped["arguments"], dumped["status"]) == (expected_name, expected_arguments, "completed")
     assert "tool" not in dumped and "limit" not in dumped
+
+
+@pytest.mark.parametrize("limit", ["five", 1.5, True, [5]])
+def test_tool_limit_item_old_shape_rejects_non_integer_limit(limit):
+    with pytest.raises(ValidationError):
+        OpenAIResponseToolLimitReached.model_validate(
+            {"type": "tool_limit_reached", "id": "tlr_1", "tool": "web_search", "limit": limit}
+        )
 
 
 async def test_tool_limit_item_old_shape_is_accepted_as_input(

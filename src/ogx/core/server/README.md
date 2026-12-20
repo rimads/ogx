@@ -58,6 +58,17 @@ global `MeterProvider` and manages OTLP export; in that case the scrape reader i
 the existing provider instead of installing a competing one, so ogx metrics still reach the
 scrape endpoint.
 
+### Tool Content on Spans (staging only)
+
+`execute_tool` spans carry only the tool's name, type, call id and result size by default.
+Set `OGX_TRACE_TOOL_CONTENT` (`1`/`true`) to also record `gen_ai.tool.call.arguments` and
+`gen_ai.tool.call.result`, each cut to 8 KiB with a `...[truncated, N bytes total]` marker.
+The switch only takes effect when `OTEL_RESOURCE_ATTRIBUTES` sets
+`deployment.environment.name` (or `deployment.environment`) to `dev`, `development`,
+`local` or `staging`; otherwise it is ignored with a warning. Both are read once at
+startup. Tool content can hold patient data: never set this in production, and it never
+goes to logs or metric labels.
+
 ### Response Handling
 
 - Non-streaming responses return JSON via FastAPI's standard response handling.

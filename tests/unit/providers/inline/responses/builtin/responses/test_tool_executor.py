@@ -425,7 +425,7 @@ class TestMcpEndpointSsrfValidation:
 
 class TestExecuteToolSpan:
     """Tool calls get a GenAI execute_tool span: an MCP error result or a raised error marks it ERROR,
-    and neither the arguments nor the result ever reach it."""
+    and neither the arguments nor the result reach it unless OGX_TRACE_TOOL_CONTENT is on."""
 
     _ARGUMENT = "patient-argument-value"
     _RESULT = "tool-result-text"
@@ -528,3 +528,106 @@ class TestExecuteToolSpan:
         span = self._only_span(spans)
         assert span.status.status_code == StatusCode.ERROR
         assert span.attributes["error.type"] == "ValueError"
+
+
+class TestExecuteToolSpanContent:
+    """OGX_TRACE_TOOL_CONTENT puts truncated tool arguments and results on the span, on dev/staging only."""
+
+    @pytest.fixture
+    def spans(self, monkeypatch):
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+        from ogx.providers.inline.responses.builtin.responses import tool_executor as tool_executor_module
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        monkeypatch.setattr(tool_executor_module, "tracer", provider.get_tracer("test"))
+        return exporter
+
+    @pytest.fixture
+    def content_on(self, monkeypatch):
+        from ogx.providers.inline.responses.builtin.responses import tool_executor as tool_executor_module
+
+        monkeypatch.setattr(tool_executor_module, "_TRACE_TOOL_CONTENT", True)
+
+    async def _call_runtime_tool(self, tool_executor, kwargs, result=None, error=None):
+        tool_executor.tool_runtime_api.invoke_tool = AsyncMock(return_value=result, side_effect=error)
+        return await tool_executor._execute_tool(
+            function_name="lookup", tool_kwargs=kwargs, ctx=None, tool_call_id="call_9"
+        )
+
+    async def test_off_by_default_no_content(self, tool_executor, spans):
+        from ogx.providers.inline.responses.builtin.responses import tool_executor as tool_executor_module
+
+        assert tool_executor_module._TRACE_TOOL_CONTENT is False
+        await self._call_runtime_tool(tool_executor, {"q": "x"}, ToolInvocationResult(content="answer"))
+
+        (span,) = spans.get_finished_spans()
+        assert "gen_ai.tool.call.arguments" not in span.attributes
+        assert "gen_ai.tool.call.result" not in span.attributes
+
+    async def test_on_adds_arguments_and_result(self, tool_executor, spans, content_on):
+        await self._call_runtime_tool(
+            tool_executor, {"q": "aspirin"}, ToolInvocationResult(content=[TextContentItem(text="answer")])
+        )
+
+        (span,) = spans.get_finished_spans()
+        assert span.attributes["gen_ai.tool.call.arguments"] == '{"q": "aspirin"}'
+        assert span.attributes["gen_ai.tool.call.result"] == "answer"
+
+    async def test_on_truncates_to_8_kib(self, tool_executor, spans, content_on):
+        big = "é" * 10_000  # 2 bytes each: the cut must not split a character
+        await self._call_runtime_tool(tool_executor, {"q": big}, ToolInvocationResult(content=big))
+
+        (span,) = spans.get_finished_spans()
+        for key in ("gen_ai.tool.call.arguments", "gen_ai.tool.call.result"):
+            value = span.attributes[key]
+            kept, marker = value.rsplit("...[truncated, ", 1)
+            assert len(kept.encode()) <= 8 * 1024
+            assert marker.endswith(" bytes total]")
+
+    async def test_on_raising_tool_keeps_arguments_without_result(self, tool_executor, spans, content_on):
+        from opentelemetry.trace import StatusCode
+
+        error_exc, _ = await self._call_runtime_tool(tool_executor, {"q": "x"}, error=RuntimeError("down"))
+
+        assert isinstance(error_exc, RuntimeError)
+        (span,) = spans.get_finished_spans()
+        assert span.status.status_code == StatusCode.ERROR
+        assert span.attributes["gen_ai.tool.call.arguments"] == '{"q": "x"}'
+        assert "gen_ai.tool.call.result" not in span.attributes
+        assert not span.events
+
+    async def test_on_error_result_is_recorded(self, tool_executor, spans, content_on):
+        from opentelemetry.trace import StatusCode
+
+        result = ToolInvocationResult(content="bad input", error_code=1, error_message="bad input")
+        await self._call_runtime_tool(tool_executor, {"q": "x"}, result)
+
+        (span,) = spans.get_finished_spans()
+        assert span.status.status_code == StatusCode.ERROR
+        assert span.attributes["gen_ai.tool.call.result"] == "bad input"
+
+    @pytest.mark.parametrize(
+        ("switch", "resource", "expected"),
+        [
+            (None, "deployment.environment.name=staging", False),
+            ("true", None, False),
+            ("true", "deployment.environment.name=production", False),
+            ("yes", "deployment.environment.name=staging", False),
+            ("true", "service.name=ogx,deployment.environment.name=staging", True),
+            ("1", "deployment.environment=dev", True),
+        ],
+    )
+    def test_switch_needs_dev_or_staging(self, monkeypatch, switch, resource, expected):
+        from ogx.providers.inline.responses.builtin.responses.tool_executor import _read_trace_tool_content
+
+        for name, value in (("OGX_TRACE_TOOL_CONTENT", switch), ("OTEL_RESOURCE_ATTRIBUTES", resource)):
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
+        assert _read_trace_tool_content() is expected

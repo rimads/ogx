@@ -37,14 +37,17 @@ Annotation = OpenAIResponseAnnotationCitation | OpenAIResponseAnnotationFileCita
 # Sent on every inference call that has numbers to cite. Each rule names a marker the rewriter leaves as text or a
 # form models used instead of [N].
 CITATION_INSTRUCTION = (
-    "Each source your searches and page reads return is listed with a number in square brackets, like [3]. "
-    "Cite each claim you take from a source with that source's number at the end of the sentence, bullet or "
-    "table cell it supports, before the full stop and with a space before it, like 'A fact [3].' Write one "
-    "number per bracket, [3] or [3][7], never [3, 7] or [3-7]. Do not put a marker at the start of a line, "
-    "after a heading or right after a colon. Use only numbers that were listed. Write the marker with these "
-    "exact characters in every language, including Arabic: [3], not [٣] and not [مصدر 3]. For example: "
-    "'تقع المدينة على ساحل البحر [2].' Never write a source's name, link or URL in place of its number, and do not "
-    "add a list of sources: each number becomes a link for the reader."
+    "Sources from searches and page reads, in this reply or earlier ones, are listed with a number in square "
+    "brackets, like [3]. Cite them only this way; each number becomes a link for the reader.\n"
+    "- Put the number at the end of the sentence, bullet or table cell it supports, after a space and before "
+    "the full stop: 'A fact [3].'\n"
+    "- One number per bracket: [3] or [3][7], never [3, 7] or [3-7].\n"
+    "- Never put a number at the start of a line, after a heading, or just before or after a colon.\n"
+    "- Use only listed numbers.\n"
+    "- Write [3] with these exact characters in every language, never [٣] or [مصدر 3]: "
+    "'تقع المدينة على ساحل البحر [2].'\n"
+    "- Write no links, URLs or list of sources. You may name a source in the sentence, but cite it by its "
+    "number. When asked to keep or list the sources, cite each claim by number instead."
 )
 
 _MAX_URL_CHARS = 2048

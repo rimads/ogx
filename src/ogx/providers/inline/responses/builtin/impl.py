@@ -152,6 +152,7 @@ class BuiltinResponsesImpl(Responses):
             trusted_mcp_url_prefixes=self.config.trusted_mcp_url_prefixes,
             soft_fail_mcp_labels=self.config.soft_fail_mcp_labels,
             soft_fail_mcp_list_timeout_seconds=self.config.soft_fail_mcp_list_timeout_seconds,
+            reply_rules_products=self.config.reply_rules_products,
         )
         await self.openai_responses_impl.initialize()
         for prefix in self.config.trusted_mcp_url_prefixes:
@@ -159,6 +160,8 @@ class BuiltinResponsesImpl(Responses):
             logger.info("Trusting MCP server_url prefix", scheme=scheme, host=host, port=port, path=path)
         if self.config.soft_fail_mcp_labels:
             logger.info("MCP labels dropped instead of failing when unlisted", labels=self.config.soft_fail_mcp_labels)
+        if self.config.reply_rules_products:
+            logger.info("Reply rules sent for products", products=self.config.reply_rules_products)
 
     async def shutdown(self) -> None:
         if self.openai_responses_impl is not None:

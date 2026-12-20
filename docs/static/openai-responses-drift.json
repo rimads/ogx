@@ -4,8 +4,8 @@
     "mapped_schemas": 60,
     "skipped_schemas": 57,
     "response_schemas_in_spec": 116,
-    "total_issues": 20,
-    "missing_fields": 20,
+    "total_issues": 19,
+    "missing_fields": 19,
     "extra_fields": 0,
     "unmapped_schemas": 0,
     "stale_mappings": 0,
@@ -37,11 +37,6 @@
       "spec_schema": "MCPTool",
       "field": "server_description",
       "pydantic_model": "OpenAIResponseInputToolMCP"
-    },
-    {
-      "spec_schema": "MCPToolCall",
-      "field": "approval_request_id",
-      "pydantic_model": "OpenAIResponseOutputMessageMCPCall"
     },
     {
       "spec_schema": "MCPToolCall",

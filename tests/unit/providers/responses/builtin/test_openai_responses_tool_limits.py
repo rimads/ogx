@@ -25,6 +25,7 @@ from ogx_api.openai_responses import (
     OpenAIResponseToolLimitReached,
 )
 from ogx_api.responses.models import CreateResponseRequest
+from ogx_api.tools import ToolInvocationResult
 from tests.unit.providers.responses.builtin.test_openai_responses_agent import _offered_tool_names
 from tests.unit.providers.responses.builtin.test_openai_responses_agent_capped import (
     _ANSWER,
@@ -508,6 +509,98 @@ async def test_tool_limit_item_without_tool_and_limit_is_accepted_as_input(
 
     assert result.status == "completed"
     assert _answer_text(result) == _ANSWER
+
+
+def _item_events(events):
+    """(event type, item id) of every stream event that names an output item."""
+    return [
+        (e.type, getattr(e, "item_id", None) or e.item.id)
+        for e in events
+        if getattr(e, "item_id", None) or getattr(e, "item", None)
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_skipped_calls_leave_no_item_and_failed_page_reads_stay_visible(
+    openai_responses_impl, mock_inference_api, web_search_tool, stream
+):
+    """Five searches, then searches past the limit next to page reads: only calls that ran are in the output.
+
+    A page read that ran and failed is a real error and stays a failed web_search_call.
+    """
+
+    def page(n):
+        return ("web_search", f'{{"url":"https://example.com/{n}"}}')
+
+    async def invoke(tool_name, kwargs):
+        if kwargs.get("url", "").endswith(("/1", "/2", "/3")):
+            raise RuntimeError("page could not be read")
+        return ToolInvocationResult(content="Search results")
+
+    web_search_tool.invoke_tool.side_effect = invoke
+    turns = [*["web_search"] * 5, ["web_search", page(1), "web_search", page(2), page(3), "web_search"]]
+    turns += [[page(4), page(5), page(6)]]
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(turns)
+
+    result = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input="Test input",
+            model="gpt-4o",
+            tools=[OpenAIResponseInputToolWebSearch(type="web_search")],
+            metadata={"avey_tool_limits": "web_search=5,web_page=5"},
+            stream=stream,
+        )
+    )
+    events = [event async for event in result] if stream else []
+    result = events[-1].response if stream else result
+
+    assert [(item.type, getattr(item, "status", None)) for item in result.output[:-1]] == [
+        *[("web_search_call", "completed")] * 5,
+        ("tool_limit_reached", "completed"),
+        *[("web_search_call", "failed")] * 3,
+        *[("web_search_call", "completed")] * 2,
+        ("tool_limit_reached", "completed"),
+    ]
+    assert _limits_reached(result) == [("web_search", 5), ("web_page", 5)]
+    assert web_search_tool.invoke_tool.await_count == 10
+    assert result.status == "completed"
+    assert _answer_text(result) == _ANSWER
+    # The model is still told about each skipped call.
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert ["call limit" in m.content for m in _skipped(calls[6], "call_5_0")] == [True]
+    assert ["call limit" in m.content for m in _skipped(calls[7], "call_6_2")] == [True]
+    if stream:
+        output_ids = {item.id for item in result.output}
+        item_events = _item_events(events)
+        assert {item_id for _, item_id in item_events} == output_ids
+        # A call that ran sends its arguments after its item is added.
+        first_id = result.output[0].id
+        assert [kind for kind, item_id in item_events if item_id == first_id][:3] == [
+            "response.output_item.added",
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+        ]
+        numbers = [e.sequence_number for e in events]
+        assert numbers == sorted(set(numbers))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_calls_past_max_tool_calls_leave_no_item(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server, stream
+):
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
+        [["web_search", "run_calculator", "web_search", "run_calculator"]]
+    )
+
+    created = await _create_with_calc(openai_responses_impl, stream=stream, max_tool_calls=2)
+    result, events = created if stream else (created, [])
+
+    assert _calls_made(result) == ["web_search_call", "mcp_call"]
+    assert _limits_reached(result) == []
+    assert result.status == "completed"
+    assert _answer_text(result) == _ANSWER
+    if stream:
+        assert {item_id for _, item_id in _item_events(events)} == {item.id for item in result.output}
 
 
 def test_tool_limit_item_output_shape():

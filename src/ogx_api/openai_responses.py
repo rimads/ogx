@@ -346,6 +346,7 @@ class OpenAIResponseOutputMessageMCPCall(BaseModel):
     :param server_label: Label identifying the MCP server handling the call
     :param error: (Optional) Error message if the MCP call failed
     :param output: (Optional) Output result from the successful MCP call
+    :param approval_request_id: (Optional) ID of the approval request this call was approved through
     """
 
     id: str
@@ -355,6 +356,7 @@ class OpenAIResponseOutputMessageMCPCall(BaseModel):
     server_label: str
     error: str | None = None
     output: str | None = None
+    approval_request_id: str | None = None
 
 
 class MCPListToolsTool(BaseModel):

@@ -5,10 +5,12 @@
 # the root directory of this source tree.
 
 import asyncio
+import json
 import time
 from unittest.mock import Mock, patch
 
 import pytest
+from pydantic import ValidationError
 
 from ogx.providers.inline.responses.builtin.responses.streaming import (
     _MAX_TOOL_CALLS_REACHED_PROMPT,
@@ -68,7 +70,9 @@ def _calls_made(result):
 
 
 def _limits_reached(result):
-    return [(item.tool, item.limit) for item in result.output if item.type == "tool_limit_reached"]
+    return [
+        (item.name, json.loads(item.arguments)["limit"]) for item in result.output if item.type == "tool_limit_reached"
+    ]
 
 
 def _skipped(call, tool_call_id):
@@ -418,6 +422,7 @@ async def test_model_repeating_a_used_up_tool_gets_one_answer_turn_without_tools
             if e.type == "response.output_item.added" and getattr(e.item, "type", None) == "tool_limit_reached"
         ]
         assert len(added) == 1
+        assert (added[0].item.name, added[0].item.arguments) == ("web_search", '{"limit": 1}')
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -503,5 +508,60 @@ async def test_tool_limit_item_without_tool_and_limit_is_accepted_as_input(
 
     assert result.status == "completed"
     assert _answer_text(result) == _ANSWER
-    item = OpenAIResponseToolLimitReached(id="tlr_2", tool="web_search", limit=5)
-    assert item.model_dump()["tool"] == "web_search"
+
+
+def test_tool_limit_item_output_shape():
+    item = OpenAIResponseToolLimitReached(id="tlr_1", name="web_search", arguments=json.dumps({"limit": 5}))
+
+    assert item.model_dump() == {
+        "id": "tlr_1",
+        "type": "tool_limit_reached",
+        "status": "completed",
+        "name": "web_search",
+        "arguments": '{"limit": 5}',
+    }
+
+
+@pytest.mark.parametrize(
+    "fields, expected_name, expected_arguments",
+    [
+        ({"status": "completed", "name": "web_search", "arguments": '{"limit": 5}'}, "web_search", '{"limit": 5}'),
+        ({"tool": "web_search", "limit": 5}, "web_search", '{"limit": 5}'),
+        ({}, None, None),
+    ],
+    ids=["new_shape", "old_shape", "neither"],
+)
+def test_tool_limit_item_input_shapes(fields, expected_name, expected_arguments):
+    item = OpenAIResponseToolLimitReached.model_validate({"type": "tool_limit_reached", "id": "tlr_1", **fields})
+
+    dumped = item.model_dump()
+    assert (dumped["name"], dumped["arguments"], dumped["status"]) == (expected_name, expected_arguments, "completed")
+    assert "tool" not in dumped and "limit" not in dumped
+
+
+@pytest.mark.parametrize("limit", ["five", 1.5, True, [5]])
+def test_tool_limit_item_old_shape_rejects_non_integer_limit(limit):
+    with pytest.raises(ValidationError):
+        OpenAIResponseToolLimitReached.model_validate(
+            {"type": "tool_limit_reached", "id": "tlr_1", "tool": "web_search", "limit": limit}
+        )
+
+
+async def test_tool_limit_item_old_shape_is_accepted_as_input(
+    openai_responses_impl, mock_inference_api, web_search_tool
+):
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls([])
+
+    result = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input=[
+                {"role": "user", "content": "Search"},
+                {"type": "tool_limit_reached", "id": "tlr_1", "tool": "web_search", "limit": 1},
+                {"role": "user", "content": "Go on"},
+            ],
+            model="gpt-4o",
+        )
+    )
+
+    assert result.status == "completed"
+    assert _answer_text(result) == _ANSWER

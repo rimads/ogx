@@ -2375,7 +2375,9 @@ class StreamingResponseOrchestrator:
     async def _add_tool_limit_reached(
         self, tool: str, limit: int, output_messages: list[OpenAIResponseOutput]
     ) -> AsyncIterator[OpenAIResponseObjectStream]:
-        item = OpenAIResponseToolLimitReached(id=f"tlr_{uuid.uuid4().hex}", tool=tool, limit=limit)
+        item = OpenAIResponseToolLimitReached(
+            id=f"tlr_{uuid.uuid4().hex}", name=tool, arguments=json.dumps({"limit": limit})
+        )
         output_index = len(output_messages)
         output_messages.append(item)
         self.sequence_number += 1

@@ -4,6 +4,8 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
+import pytest
+
 from ogx_api import (
     OpenAIResponseOutputMessageWebSearchToolCall,
     WebSearchActionFind,
@@ -78,7 +80,7 @@ class TestWebSearchToolCallWithFindAction:
         )
 
         assert tool_call.action is not None
-        assert tool_call.action.type == "find_in_page"
+        assert tool_call.action.type == "find"
         assert tool_call.action.url == "https://example.com/page"
         assert tool_call.action.pattern == "search pattern"
 
@@ -174,6 +176,22 @@ class TestWebSearchToolCallSerialization:
         )
         data = tool_call.model_dump()
 
-        assert data["action"]["type"] == "find_in_page"
+        assert data["action"]["type"] == "find"
         assert data["action"]["url"] == "https://example.com/page"
         assert data["action"]["pattern"] == "find this"
+
+
+class TestFindActionInputTypes:
+    @pytest.mark.parametrize("action_type", ["find", "find_in_page"])
+    def test_both_types_accepted_and_emitted_as_find(self, action_type):
+        tool_call = OpenAIResponseOutputMessageWebSearchToolCall.model_validate(
+            {
+                "id": "ws_011",
+                "status": "completed",
+                "type": "web_search_call",
+                "action": {"type": action_type, "url": "https://example.com/page", "pattern": "p"},
+            }
+        )
+
+        assert isinstance(tool_call.action, WebSearchActionFind)
+        assert tool_call.model_dump()["action"] == {"type": "find", "url": "https://example.com/page", "pattern": "p"}

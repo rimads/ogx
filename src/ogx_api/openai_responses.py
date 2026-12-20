@@ -4,11 +4,12 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
+import json
 from collections.abc import Sequence
 from enum import Enum, StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from typing_extensions import TypedDict
 
 from ogx_api.inference import OpenAITokenLogProb
@@ -254,9 +255,15 @@ class WebSearchActionOpenPage(BaseModel):
 class WebSearchActionFind(BaseModel):
     """Web search action: searches for a pattern within a loaded page."""
 
-    type: Literal["find_in_page"] = "find_in_page"
+    # Emitted as "find", the type upstream Bifrost decodes; "find_in_page" still accepted on input.
+    type: Literal["find", "find_in_page"] = "find"
     url: str
     pattern: str
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def _normalize_type(cls, value: Any) -> Any:
+        return "find" if value == "find_in_page" else value
 
 
 @json_schema_type
@@ -445,15 +452,29 @@ class OpenAIResponseToolLimitReached(BaseModel):
 
     :param id: Unique identifier for this item
     :param type: Item type identifier, always "tool_limit_reached"
-    :param tool: The limited tool: web_search, web_page, file_search, or an MCP server_label
-    :param limit: The tool's call limit for this response
+    :param status: Always "completed"
+    :param name: The limited tool: web_search, web_page, file_search, or an MCP server_label
+    :param arguments: JSON string holding the tool's call limit for this response, e.g. {"limit": 5}
     """
 
     id: str
     type: Literal["tool_limit_reached"] = "tool_limit_reached"
+    status: str | None = "completed"
     # Optional so the item still validates when sent back as input by a proxy that dropped them.
-    tool: str | None = None
-    limit: int | None = None
+    name: str | None = None
+    arguments: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_legacy_tool_and_limit(cls, data: Any) -> Any:
+        # Older items carried tool/limit; map them onto name/arguments.
+        if isinstance(data, dict) and ("tool" in data or "limit" in data):
+            data = dict(data)
+            tool, limit = data.pop("tool", None), data.pop("limit", None)
+            data.setdefault("name", tool)
+            if limit is not None:
+                data.setdefault("arguments", json.dumps({"limit": limit}))
+        return data
 
 
 OpenAIResponseOutput = Annotated[

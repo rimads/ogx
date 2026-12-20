@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import os
 import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
@@ -61,12 +62,68 @@ from .types import ChatCompletionContext, ToolExecutionResult
 logger = get_logger(name=__name__, category="agents::builtin")
 tracer = trace.get_tracer(__name__)
 
+_TOOL_CONTENT_MAX_BYTES = 8 * 1024
+_TOOL_CONTENT_ENVIRONMENTS = {"dev", "development", "local", "staging"}
+
+
+def _deployment_environment() -> str | None:
+    """deployment.environment(.name) from OTEL_RESOURCE_ATTRIBUTES, the only environment signal ogx sees."""
+    for pair in os.environ.get("OTEL_RESOURCE_ATTRIBUTES", "").split(","):
+        key, _, value = pair.partition("=")
+        if key.strip() in ("deployment.environment.name", "deployment.environment"):
+            return value.strip().lower()
+    return None
+
+
+def _read_trace_tool_content() -> bool:
+    """Tool arguments and results go on spans only when switched on AND the deployment says dev/staging."""
+    if os.environ.get("OGX_TRACE_TOOL_CONTENT", "").strip().lower() not in ("1", "true"):
+        return False
+    environment = _deployment_environment()
+    if environment not in _TOOL_CONTENT_ENVIRONMENTS:
+        logger.warning(
+            "OGX_TRACE_TOOL_CONTENT ignored: deployment.environment is not dev or staging",
+            deployment_environment=environment,
+        )
+        return False
+    return True
+
+
+# Read once at import. Content can hold patient data: never put it in logs or metric labels.
+_TRACE_TOOL_CONTENT = _read_trace_tool_content()
+
+
+def _truncate_tool_content(text: str) -> str:
+    encoded = text.encode()
+    if len(encoded) <= _TOOL_CONTENT_MAX_BYTES:
+        return text
+    kept = encoded[:_TOOL_CONTENT_MAX_BYTES].decode(errors="ignore")
+    return f"{kept}...[truncated, {len(encoded)} bytes total]"
+
+
+def _tool_result_text(result: Any) -> str:
+    content = getattr(result, "content", None)
+    items = content if isinstance(content, list) else [content]
+    parts = []
+    for item in items:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, TextContentItem):
+            parts.append(item.text)
+        elif isinstance(item, ImageContentItem):
+            parts.append("[image]")
+    return "\n".join(parts)
+
 
 @contextmanager
 def _execute_tool_span(
-    tool_name: str, tool_type: str, tool_call_id: str | None, server_label: str | None = None
+    tool_name: str,
+    tool_type: str,
+    tool_call_id: str | None,
+    server_label: str | None = None,
+    arguments: dict[str, Any] | None = None,
 ) -> Iterator[Span]:
-    """A GenAI execute_tool span. It never carries tool arguments or results, only their size."""
+    """A GenAI execute_tool span. Arguments and results are added only under OGX_TRACE_TOOL_CONTENT."""
     attributes = {
         "gen_ai.operation.name": "execute_tool",
         "gen_ai.tool.name": tool_name,
@@ -76,6 +133,8 @@ def _execute_tool_span(
         attributes["gen_ai.tool.call.id"] = tool_call_id
     if server_label:
         attributes["server_label"] = server_label
+    if _TRACE_TOOL_CONTENT and arguments is not None:
+        attributes["gen_ai.tool.call.arguments"] = _truncate_tool_content(json.dumps(arguments, default=str))
     # Exceptions are recorded by type only: their messages can quote tool arguments or results.
     with tracer.start_as_current_span(
         f"execute_tool {tool_name}", attributes=attributes, record_exception=False, set_status_on_exception=False
@@ -89,6 +148,8 @@ def _execute_tool_span(
 
 def _record_tool_result(span: Span, result: Any) -> None:
     span.set_attribute("ogx.tool.result_size_bytes", _result_size_bytes(result))
+    if _TRACE_TOOL_CONTENT and result is not None:
+        span.set_attribute("gen_ai.tool.call.result", _truncate_tool_content(_tool_result_text(result)))
     # MCP reports a failed tool inside a successful call (isError), which becomes error_code/error_message.
     if result is not None and (
         (getattr(result, "error_code", None) or 0) > 0 or getattr(result, "error_message", None)
@@ -527,7 +588,9 @@ class ToolExecutor:
 
                 mcp_tool = mcp_tool_to_server[function_name]
                 # Opened before the endpoint checks, so a blocked call also shows as a failed span.
-                with _execute_tool_span(function_name, "extension", tool_call_id, mcp_tool.server_label) as span:
+                with _execute_tool_span(
+                    function_name, "extension", tool_call_id, mcp_tool.server_label, tool_kwargs
+                ) as span:
                     if not mcp_tool.server_url:
                         raise ValueError(f"Failed to invoke MCP tool {function_name}: server_url is not set")
                     endpoint_pins = None
@@ -562,7 +625,7 @@ class ToolExecutor:
                     # Use vector_stores.search API instead of file_search tool
                     # to support filters and ranking_options
                     query = tool_kwargs.get("query", "")
-                    with _execute_tool_span(function_name, "datastore", tool_call_id) as span:
+                    with _execute_tool_span(function_name, "datastore", tool_call_id, arguments=tool_kwargs) as span:
                         result = await self._execute_file_search_via_vector_store(
                             query=query,
                             response_file_search_tool=response_file_search_tool,
@@ -585,14 +648,14 @@ class ToolExecutor:
                         if response_web_search_tool.search_context_size:
                             tool_kwargs["search_context_size"] = response_web_search_tool.search_context_size
 
-                with _execute_tool_span(function_name, "extension", tool_call_id) as span:
+                with _execute_tool_span(function_name, "extension", tool_call_id, arguments=tool_kwargs) as span:
                     result = await self.tool_runtime_api.invoke_tool(
                         tool_name=function_name,
                         kwargs=tool_kwargs,
                     )
                     _record_tool_result(span, result)
             else:
-                with _execute_tool_span(function_name, "extension", tool_call_id) as span:
+                with _execute_tool_span(function_name, "extension", tool_call_id, arguments=tool_kwargs) as span:
                     result = await self.tool_runtime_api.invoke_tool(
                         tool_name=function_name,
                         kwargs=tool_kwargs,

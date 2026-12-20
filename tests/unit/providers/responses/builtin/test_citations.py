@@ -761,7 +761,7 @@ async def test_a_streamed_answer_cut_mid_marker_keeps_its_tail(
 @pytest.mark.parametrize(
     "action", [WebSearchActionOpenPage(url=PY), WebSearchActionFind(url=PY, pattern="3.13")], ids=["open", "find"]
 )
-async def test_a_page_action_gets_no_numbers(openai_responses_impl, mock_inference_api, action):
+async def test_a_page_action_lists_the_page_it_read(openai_responses_impl, mock_inference_api, action):
     impl = openai_responses_impl
     _offer_web_search(impl)
     _search(impl, mock_inference_api, [], "It says so [1].")
@@ -774,12 +774,12 @@ async def test_a_page_action_gets_no_numbers(openai_responses_impl, mock_inferen
     )
 
     tool_message = _tool_message(mock_inference_api)
-    assert "Sources:" not in tool_message and CITATION_INSTRUCTION not in tool_message
+    assert f"Sources:\n[1] {PY}\n" in tool_message and CITATION_INSTRUCTION in tool_message
     call = next(item for item in result.output if isinstance(item, OpenAIResponseOutputMessageWebSearchToolCall))
     assert call.action == action
-    assert _cited(result) == []
+    assert _cited(result) == [(PY, "P")]
     message = next(item for item in result.output if isinstance(item, OpenAIResponseMessage))
-    assert message.content[0].text == "It says so [1]."
+    assert message.content[0].text == f"It says so {_link(PY, 'python.org')}."
 
 
 @pytest.mark.parametrize(

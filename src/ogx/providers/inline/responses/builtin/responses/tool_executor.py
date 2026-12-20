@@ -701,8 +701,14 @@ class ToolExecutor:
                     # Only typed objects are trusted; a dict falls back to search rather than risk parsing.
                     if isinstance(provider_action, WebSearchActionOpenPage | WebSearchActionFind):
                         message.action = provider_action
-                        # A page gets a number only if a search, live or replayed, already showed it.
-                        if ctx.citations and (number := ctx.citations.shown_number(provider_action.url)):
+                        # A page that was read is a source: under the number a search gave it, else a new one.
+                        if ctx.citations and (
+                            number := ctx.citations.add_page(
+                                provider_action.url,
+                                _page_title(metadata.get("sources"), provider_action.url),
+                                tool_kwargs.get("url"),
+                            )
+                        ):
                             cited[number] = None
                     else:
                         sources = []
@@ -791,6 +797,14 @@ class ToolExecutor:
             input_message = OpenAIToolMessageParam(content=text, tool_call_id=tool_call_id)
 
         return message, input_message
+
+
+def _page_title(sources: object, url: str | None) -> str | None:
+    """The title a page read reports for the page at url, if any."""
+    for source in sources if isinstance(sources, list) else []:
+        if isinstance(source, dict) and source.get("url") == url:
+            return source.get("title")
+    return None
 
 
 def _append_text(content: str | list[Any], text: str) -> str | list[Any]:

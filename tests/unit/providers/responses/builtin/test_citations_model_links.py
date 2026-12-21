@@ -202,6 +202,69 @@ def test_many_model_written_links_are_read_in_linear_time():
         assert time.perf_counter() - start < 1.0
 
 
+GINA = "https://ginasthma.org/2026-gina-strategy-report-executive-summary-published/"
+SITE3 = "https://www.nhlbi.nih.gov/health/asthma"
+
+
+def _gina(chunks: list[str]):
+    """_rewrite with seven listed sources, source 3 at SITE3 and source 7 at GINA, as in the staging answer."""
+    registry = CitationRegistry()
+    for n in range(1, 7):
+        registry.add(SITE3 if n == 3 else f"https://site{n}.example.com/", f"Source {n}")
+    registry.add(GINA, "GINA 2026 Executive Summary")
+    rewriter = CitationRewriter({}, registry)
+    sent = "".join(rewriter.feed(chunk)[0] for chunk in chunks) + rewriter.finish()[0]
+    assert sent == rewriter.text
+    for a in rewriter.annotations:
+        assert sent[a.start_index : a.end_index] == _link(a.url, link_label(a.url))
+    return sent, [a.url for a in rewriter.annotations]
+
+
+G = _link(GINA, "ginasthma.org")
+S3 = _link(SITE3, "nhlbi.nih.gov")
+
+
+# A link and the number of the same source give one citation; an emphasis pair stays bold around a lone citation.
+@pytest.mark.parametrize(
+    "answer,text,cited",
+    [
+        (f"**{GINA}** [7]", f"**{G}**", [GINA]),
+        (f"**[{GINA}]({GINA})** [7]", f"**{G}**", [GINA]),
+        (f"**<{GINA}>** [7]", f"**{G}**", [GINA]),
+        (f"**[GINA 2026 Executive Summary]({GINA})** [7]", f"**GINA 2026 Executive Summary** {G}", [GINA]),
+        (f"- **Executive summary:** {GINA} [7]", f"- **Executive summary:** {G}", [GINA]),
+        ("**GINA 2026 Executive Summary** [7]", f"**GINA 2026 Executive Summary** {G}", [GINA]),
+        (f"**{GINA}**", f"**{G}**", [GINA]),
+        (f"*[ginasthma.org]({GINA})*", f"*{G}*", [GINA]),
+        (f"**{GINA}** [3]", f"**{G}** {S3}", [GINA, SITE3]),
+        (f"**[GINA]({GINA})** [7][3] next.", f"**GINA** {G} {S3} next.", [GINA, SITE3]),
+        (f"**{GINA}** [3][7].", f"**{G}** {S3}.", [GINA, SITE3]),
+        (f"See {GINA} [7] and more.", f"See {G} and more.", [GINA]),
+        (f"See {GINA}. [7]", f"See {G}. {G}", [GINA, GINA]),
+        (f"See {GINA} [7]-x", f"See {G} [7]-x", [GINA]),
+        (f"See [GINA]({GINA}) [7](https://made.up/)", f"See GINA {G}", [GINA]),
+    ],
+)
+def test_a_link_cited_again_by_its_number_gives_one_citation(answer, text, cited):
+    assert _gina([answer]) == (text, cited)
+
+
+@pytest.mark.parametrize(
+    "answer", [f"**{GINA}** [7]", f"**[GINA 2026 Executive Summary]({GINA})** [7]", f"**{GINA}** [7][3] next."]
+)
+def test_a_link_cited_again_gives_one_citation_at_any_split(answer):
+    whole = _gina([answer])
+    for i in range(1, len(answer)):
+        assert _gina([answer[:i], answer[i:]]) == whole
+    assert _gina(list(answer)) == whole
+
+
+def test_a_number_dropped_after_its_link_does_not_count_against_the_link_limit():
+    text, cited = _gina(["Fact [1]. " * 63 + f"[GINA]({GINA}) [7] [3]."])
+    assert cited == ["https://site1.example.com/"] * 63 + [GINA]
+    assert text.endswith(f"GINA {G} [3].")
+
+
 STAGING_ANSWER = (
     f"RSV vaccination is recommended for everyone in this age group ([cdc.gov]({CDC})) ([cdc.gov]({MMWR}))."
 )

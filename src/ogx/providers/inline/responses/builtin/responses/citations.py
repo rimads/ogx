@@ -124,12 +124,23 @@ _MODEL_LINK = (
     rf"(?P<space> )?(?P<lparen>\()?(?:(?P<bang>!)?\[(?P<link_text>{_LINK_TEXT}|\[{_NUMBER}\])\]\((?P<dest>{_DEST})\)"
     rf"|<(?P<auto>{_AUTOLINK})>|(?P<bare>{_BARE_URL}))(?(lparen)\))"
 )
-_TOKEN_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_FILE}|{_MODEL_LINK}|\[(?P<numbers>{_NUMBERS})\]")
-_HOLD_LINKS = re.compile(
-    rf"{_HOLD.pattern}| ?\(?!?(?:\[(?:{_LINK_TEXT}|\[(?:{_NUMBER}\]?)?)(?:\](?:\({_DEST_START}\)?)?)?)?\Z"
-    rf"| ?\(?(?i:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/{_BARE_URL_START})?)?)?)?)?)?)?)\Z"
-    rf"| ?\(?<(?:[A-Za-z][A-Za-z0-9+.-]{{0,31}}(?::{_BARE_URL_START}>?)?|/(?:/{_BARE_URL_START}>?)?)?\Z"
+# Markers right after a link, past emphasis closers, may cite its source again; that source then gets one link.
+# One that opens a link, as in "[2](url)", is not one of them.
+_CITED_AFTER = rf"(?P<after>(?P<closers>[*_]{{0,3}}+)[ \t]{{0,4}}+(?P<cited>(?:\[{_NUMBERS}\](?!\()){{1,6}}+))?"
+_TOKEN_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_FILE}|{_MODEL_LINK}{_CITED_AFTER}|\[(?P<numbers>{_NUMBERS})\]")
+# What may follow a whole link while its markers are still coming, with the two characters after the last one.
+_CITED_AFTER_START = (
+    rf"\)?[*_]{{0,3}}+[ \t]{{0,4}}+(?:\[{_NUMBERS}\](?!\()){{0,6}}+"
+    rf"(?:\[(?:{_NUMBER}(?:, ?(?:{_NUMBER})?){{0,5}})?|(?<=\])(?s:.)?)?"
 )
+_HOLD_LINKS = re.compile(
+    rf"{_HOLD.pattern}"
+    rf"| ?\(?!?(?:\[(?:{_LINK_TEXT}|\[(?:{_NUMBER}\]?)?)(?:\](?:\({_DEST_START}(?:\){_CITED_AFTER_START})?)?)?)?\Z"
+    rf"| ?\(?(?i:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/{_BARE_URL_START}{_CITED_AFTER_START})?)?)?)?)?)?)?)\Z"
+    rf"| ?\(?<(?:[A-Za-z][A-Za-z0-9+.-]{{0,31}}(?::{_BARE_URL_START}(?:>{_CITED_AFTER_START})?)?"
+    rf"|/(?:/{_BARE_URL_START}(?:>{_CITED_AFTER_START})?)?)?\Z"
+)
+_MARKERS = re.compile(rf"\[(?P<numbers>{_NUMBERS})\]")
 _BARE_URLS = re.compile(_BARE_URL)
 _HISTORY_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_MODEL_LINK}")
 # Link text that is only a number, likely a copied marker; the citation shows its source instead.
@@ -609,7 +620,8 @@ class CitationRewriter:
                 self._code = min(len(match["ticks"]), 3)
                 self._emit(match[0])
             else:
-                self._model_link(match)
+                i = self._model_link(match)
+                continue
             i = match.end()
         keep = max(end - 1, 0)
         self._buf, self._start, self._offset = buf[keep:], end - keep, self._offset + keep
@@ -639,11 +651,14 @@ class CitationRewriter:
             return False
         return "," not in match["numbers"] or after[1:] in ("", "[", "\r", "\n")
 
-    def _web(self, match: re.Match[str]) -> None:
+    def _web(self, match: re.Match[str], linked: WebSource | None = None) -> None:
+        """A web marker; linked is a source the link just before it cites already."""
         numbers = [int(n) for n in match["numbers"].split(",")]
         sources = [s for n in numbers if self._sources and (s := self._sources.cited(n))]
         cites = self._cites(match)
-        if cites is False or len(sources) < len(numbers) or self._links + len(sources) > _MAX_LINKS:
+        complete = len(sources) == len(numbers)
+        sources = [s for s in sources if s != linked]
+        if cites is False or not complete or self._links + len(sources) > _MAX_LINKS:
             self._text_end = self._offset + match.end()
             self._emit(match[0])
             return
@@ -669,28 +684,100 @@ class CitationRewriter:
         self._link_end = self._out_len
         self._links += 1
 
-    def _model_link(self, match: re.Match[str]) -> None:
+    def _model_link(self, match: re.Match[str]) -> int:
         """A link the model wrote becomes a citation if its URL is a listed source, else its text alone. Text
-        that is only a URL or the source's domain is dropped."""
+        that is only a URL or the source's domain is dropped. Returns where the link ends in _buf, past the
+        markers after it when one of them cites its source again."""
         assert self._sources is not None  # links are only tokens when web citations are on
         source, text, trailing = _link_parts(match, self._sources)
+        end = match.start("after") if match["after"] else match.end()
         if source is None and self._sources.given(match):
-            self._emit(match[0])  # the user's or operator's own URL: the link stays as written
-            return
+            self._emit(self._buf[match.start() : end])  # the user's or operator's own URL: the link stays as written
+            return end
         if source is None or self._links >= _MAX_LINKS:
             if not text and self._after_label():
                 # "Source: <url>" would be left as "Source:"; the domain stays, as text.
                 text = _plain_domain((match["dest"] or match["auto"] or match["bare"] or "").rstrip(_URL_TRAILING))
             kept = f"({text})" if text and match["lparen"] else text
             self._emit(f"{match['space'] or ''}{kept}" if kept else "")
-        else:
-            self._emit(match["space"] or "")
-            if _shows_text(text, source):
-                self._emit(text)
-            if self._out and not self._out[-1][-1].isspace():
-                self._emit(" ")
-            self._cite(source)
+            self._emit(trailing)
+            return end
+        before = self._save()
+        self._emit(match["space"] or "")
+        shown = _shows_text(text, source)
+        if shown:
+            self._emit(text)
+        self._chip(source)
         self._emit(trailing)
+        if not match["after"] or trailing.strip("*_") or not self._cited_again(source, match):
+            return end
+        # One link for the source: after the closers when its text stays, so "**Name** (link)" keeps its bold.
+        self._restore(before)
+        self._emit(match["space"] or "")
+        if shown:
+            self._emit(f"{text}{match['closers']} ")
+            self._cite(source)
+        else:
+            self._chip(source)
+            self._emit(trailing + match["closers"])
+        for marker in _MARKERS.finditer(self._buf, match.start("cited"), match.end()):
+            self._web(marker, linked=source)
+        return match.end()
+
+    def _cited_again(self, source: WebSource, match: re.Match[str]) -> bool:
+        """Whether a marker after a link, as it would be read once the link is out, cites the link's source."""
+        assert self._sources is not None
+        saved = self._save()
+        self._emit(self._buf[match.start("closers") : match.start("cited")])
+        try:
+            for marker in _MARKERS.finditer(self._buf, match.start("cited"), match.end()):
+                if not self._cites(marker):
+                    return False
+                cited = [self._sources.cited(int(n)) for n in marker["numbers"].split(",")]
+                if source in cited and all(cited):
+                    return True
+            return False
+        finally:
+            self._restore(saved)
+
+    def _chip(self, source: WebSource) -> None:
+        # A space after an emphasis opener would leave its asterisks as text.
+        if self._out and not self._out[-1][-1].isspace() and not self._opens_emphasis():
+            self._emit(" ")
+        self._cite(source)
+
+    def _opens_emphasis(self) -> bool:
+        """Whether the output ends in a run of "*" or "_" that opens emphasis."""
+        tail = "".join(self._out[-8:])[-8:]
+        rest = tail.rstrip("*_")
+        return rest != tail and (not rest or rest[-1].isspace() or category(rest[-1])[0] == "P")
+
+    def _save(self) -> tuple[Any, ...]:
+        return (
+            len(self._out),
+            len(self.annotations),
+            self._out_len,
+            self._tail,
+            self._last_visible,
+            self._line_start,
+            self._link_end,
+            self._links,
+            self._text_end,
+        )
+
+    def _restore(self, saved: tuple[Any, ...]) -> None:
+        """Undo output of the current _rewrite call since saved, which has not been returned yet."""
+        out, annotations, *state = saved
+        del self._out[out:], self.annotations[annotations:]
+        (
+            self._out_len,
+            self._tail,
+            self._last_visible,
+            self._line_start,
+            self._link_end,
+            self._links,
+            self._text_end,
+        ) = state
 
     def _after_label(self) -> bool:
         """Whether the output ends in a label ("Source:") or a list marker, which a removed link would leave

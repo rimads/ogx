@@ -1404,14 +1404,15 @@ class StreamingResponseOrchestrator:
         return self._limit_reached(self._tool_limit_key(name, None))
 
     def _web_limit_nudge(self, offered: list[str]) -> str | None:
-        """Tell the model which half of the shared web_search function is used up while the other half is left."""
+        """Tell the model which half of the shared web_search function is used up while the other half is left.
+        It names no function: a gateway may offer the halves to the model under other names."""
         if "web_search" not in offered or "web_search" in self.mcp_tool_to_server:
             return None
         searches_done, pages_done = self._limit_reached("web_search"), self._limit_reached("web_page")
         if searches_done and not pages_done:
-            return "Web searches are used up for this response; you may still open pages with web_search and a url."
+            return "Web searches are used up for this response; you may still open pages."
         if pages_done and not searches_done:
-            return "Opening pages is used up for this response; you may still search with web_search and a query."
+            return "Opening pages is used up for this response; you may still search."
         return None
 
     def _tool_limit_key(self, name: str | None, arguments: str | None) -> str | None:

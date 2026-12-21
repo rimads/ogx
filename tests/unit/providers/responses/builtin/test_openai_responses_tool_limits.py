@@ -154,7 +154,9 @@ async def test_searches_and_page_reads_have_their_own_limits(
         assert sorted(_offered_tool_names(call)) == ["run_calculator", "web_search"]
     assert _offered_tool_names(calls[3]) == ["run_calculator"]
     for call in calls[1:3]:
-        assert call.args[0].messages[-1].content.startswith("Web searches are used up")
+        assert (
+            call.args[0].messages[-1].content == "Web searches are used up for this response; you may still open pages."
+        )
     assert "web_search call limit (1)" in _skipped(calls[2], "call_1_0")[0].content
     assert _limits_reached(result) == [("web_search", 1)]
     assert _calls_made(result) == ["web_search_call"] * 3
@@ -482,7 +484,7 @@ async def test_page_nudge_when_only_page_reads_are_used_up(
     calls = mock_inference_api.openai_chat_completion.call_args_list
     assert len(calls) == 2
     assert sorted(_offered_tool_names(calls[1])) == ["run_calculator", "web_search"]
-    assert calls[1].args[0].messages[-1].content.startswith("Opening pages is used up")
+    assert calls[1].args[0].messages[-1].content == "Opening pages is used up for this response; you may still search."
 
 
 async def test_tool_limit_item_without_tool_and_limit_is_accepted_as_input(

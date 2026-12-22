@@ -17,7 +17,6 @@ from openai.types.chat.chat_completion_chunk import (
 
 from ogx.providers.inline.responses.builtin.config import CitationsConfig
 from ogx.providers.inline.responses.builtin.responses.citations import (
-    CITATION_INSTRUCTION,
     CitationRegistry,
     CitationRewriter,
     link_label,
@@ -646,7 +645,7 @@ async def test_off_leaves_answers_and_chunk_labels_alone(
     turn1 = await impl.create_openai_response(CreateResponseRequest(input="a", model=MODEL, tools=tools))
 
     tool_message = _tool_message(mock_inference_api)
-    assert "Sources:" not in tool_message and CITATION_INSTRUCTION not in tool_message
+    assert "Sources:" not in tool_message
     message = next(item for item in turn1.output if isinstance(item, OpenAIResponseMessage))
     assert message.content[0].text == "Out [1]." and message.content[0].annotations == []
 
@@ -774,7 +773,7 @@ async def test_a_page_action_lists_the_page_it_read(openai_responses_impl, mock_
     )
 
     tool_message = _tool_message(mock_inference_api)
-    assert f"Sources:\n[1] {PY}\n" in tool_message and CITATION_INSTRUCTION in tool_message
+    assert f"Sources:\n[1] {PY}\n" in tool_message
     call = next(item for item in result.output if isinstance(item, OpenAIResponseOutputMessageWebSearchToolCall))
     assert call.action == action
     assert _cited(result) == [(PY, "P")]

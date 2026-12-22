@@ -215,14 +215,15 @@ class MemoryConfig(BaseModel):
 
 
 class CitationsConfig(BaseModel):
-    """How Responses asks models to cite web_search results and annotates the answers."""
+    """How Responses numbers web_search results and annotates the answers."""
 
     web_search: Literal["numbered", "off"] = Field(
         default="numbered",
         description=(
-            "numbered: list each web_search result as [N] with its URL, ask the model to cite [N], and "
-            "replace each cited number with a Markdown link to the source, labeled with its domain and carrying a "
-            "url_citation. off: no web_search citations. Responses with a JSON text format get no web_search citations. A request's "
+            "numbered: list each web_search result as [N] with its URL, and replace each cited number with a "
+            "Markdown link to the source, labeled with its domain and carrying a url_citation. The rules for "
+            "citing [N] are the caller's, in its instructions. off: no web_search citations. Responses with a JSON "
+            "text format get no web_search citations. A request's "
             'metadata["avey_citations"], "numbered" or "off", overrides this; other values keep it.'
         ),
     )

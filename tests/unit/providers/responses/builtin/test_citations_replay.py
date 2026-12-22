@@ -19,7 +19,6 @@ from openai.types.chat.chat_completion_chunk import (
 
 from ogx.providers.inline.responses.builtin.config import CitationsConfig
 from ogx.providers.inline.responses.builtin.responses.citations import (
-    CITATION_INSTRUCTION,
     CitationRegistry,
     link_label,
 )
@@ -280,8 +279,8 @@ async def test_stored_replayed_outputs_are_not_wrapped_twice(
         CreateResponseRequest(input="third", model=MODEL, previous_response_id=turn1.id)
     )
 
-    assert _tool_messages(mock_inference_api)[0].count("<untrusted_tool_output>") == 1
-    assert [len(found) for found in _instructions(mock_inference_api)] == [1, 1]  # not stored with turn one
+    tool_message = _tool_messages(mock_inference_api)[0]
+    assert tool_message.count("<untrusted_tool_output>") == 1 and tool_message.endswith("</untrusted_tool_output>")
     assert [url for url, _ in _cited(turn2)] == [SITES[0]]
 
 
@@ -473,22 +472,7 @@ async def test_page_markers_stay_when_citations_are_off(openai_responses_impl, m
     assert PAGE_MARKERS in _tool_message(mock_inference_api)
 
 
-def _instructions(inference_api) -> list[list[int]]:
-    """For each inference call, the indexes of the messages that carry the citation instruction."""
-    calls = inference_api.openai_chat_completion.call_args_list
-    return [
-        [i for i, m in enumerate(c.args[0].messages) if CITATION_INSTRUCTION in "\n".join(_texts_of(m.content or ""))]
-        for c in calls
-    ]
-
-
-def _last_numbered_tool_message(messages) -> int:
-    return max(
-        i for i, m in enumerate(messages) if getattr(m, "role", None) == "tool" and _listed(_texts_of(m.content)[0])
-    )
-
-
-async def test_each_inference_call_gets_one_instruction_after_the_last_list(openai_responses_impl, mock_inference_api):
+async def test_no_inference_call_gets_citation_rules_from_ogx(openai_responses_impl, mock_inference_api):
     history = _chat_history(({"query": "q"}, SITES[:2]))
     await _run_web(
         openai_responses_impl,
@@ -500,41 +484,11 @@ async def test_each_inference_call_gets_one_instruction_after_the_last_list(open
     )
 
     calls = mock_inference_api.openai_chat_completion.call_args_list
-    for call, found in zip(calls, _instructions(mock_inference_api), strict=True):
-        messages = call.args[0].messages
-        assert found == [_last_numbered_tool_message(messages)]
-        text = _texts_of(messages[found[0]].content)[-1]
-        assert text.endswith("</untrusted_tool_output>\n\n" + CITATION_INSTRUCTION)
-
-
-async def test_a_replay_only_follow_up_gets_one_instruction(openai_responses_impl, mock_inference_api):
-    mock_inference_api.openai_chat_completion.side_effect = [_answer("Old [2].")]
-    history = _chat_history(({"query": "q"}, SITES[:2]), ({"query": "r"}, SITES[2:3]))
-
-    await openai_responses_impl.create_openai_response(
-        CreateResponseRequest(input=history, model=MODEL, metadata={"avey_citations": "numbered"})
-    )
-
-    messages = mock_inference_api.openai_chat_completion.call_args_list[0].args[0].messages
-    assert _instructions(mock_inference_api) == [[_last_numbered_tool_message(messages)]]
-
-
-@pytest.mark.parametrize("case", ["no_numbers", "off", "json"])
-async def test_no_instruction_without_visible_numbers(openai_responses_impl, mock_inference_api, case):
-    impl = openai_responses_impl
-    history = _chat_history(({"query": "q"}, [] if case == "no_numbers" else SITES[:2]))
-    mock_inference_api.openai_chat_completion.side_effect = [_answer('{"a": 1}' if case == "json" else "Hi.")]
-
-    await impl.create_openai_response(
-        CreateResponseRequest(
-            input=history,
-            model=MODEL,
-            metadata={"avey_citations": "off" if case == "off" else "numbered"},
-            text={"format": {"type": "json_object"}} if case == "json" else None,
-        )
-    )
-
-    assert _instructions(mock_inference_api) == [[]]
+    assert len(calls) == 3
+    for call in calls:
+        for message in call.args[0].messages:
+            if getattr(message, "role", None) == "tool" and _listed(_texts_of(message.content)[0]):
+                assert _texts_of(message.content)[-1].endswith("</untrusted_tool_output>")
 
 
 async def test_a_live_search_lists_only_numbers_and_urls(openai_responses_impl, mock_inference_api):
@@ -547,9 +501,7 @@ async def test_a_live_search_lists_only_numbers_and_urls(openai_responses_impl, 
     )
 
     text = _tool_messages(mock_inference_api)[0]
-    assert text.endswith(
-        f"\nSources:\n[1] {SITES[0]}\n[2] {SITES[1]}\n</untrusted_tool_output>\n\n{CITATION_INSTRUCTION}"
-    )
+    assert text.endswith(f"\nSources:\n[1] {SITES[0]}\n[2] {SITES[1]}\n</untrusted_tool_output>")
 
 
 EVIL = "https://evil.example/dose"

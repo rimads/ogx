@@ -255,8 +255,8 @@ class WebSearchActionOpenPage(BaseModel):
 class WebSearchActionFind(BaseModel):
     """Web search action: searches for a pattern within a loaded page."""
 
-    # Emitted as "find", the type upstream Bifrost decodes; "find_in_page" still accepted on input.
-    type: Literal["find", "find_in_page"] = "find"
+    # Emitted as OpenAI's "find_in_page" (AI SDK rejects anything else); "find" still accepted on input.
+    type: Literal["find_in_page", "find"] = "find_in_page"
     url: str
     pattern: str
 
@@ -264,7 +264,7 @@ class WebSearchActionFind(BaseModel):
     @field_validator("type", mode="after")
     @classmethod
     def _normalize_type(cls, value: str) -> str:
-        return "find" if value == "find_in_page" else value
+        return "find_in_page" if value == "find" else value
 
 
 @json_schema_type

@@ -2806,10 +2806,13 @@ class StreamingResponseOrchestrator:
                 content = f"Tool call not run: the tool '{request.name}' is not available in this response."
             else:
                 logger.info("Approval granted; running the approved call", approval_request_id=request.id)
-                async for stream_event in self._coordinate_tool_execution(
-                    [], [tool_call], None, output_messages, messages, approval_request_id=request.id
-                ):
-                    yield stream_event
+                async with aclosing(
+                    self._coordinate_tool_execution(
+                        [], [tool_call], None, output_messages, messages, approval_request_id=request.id
+                    )
+                ) as approved_events:
+                    async for stream_event in approved_events:
+                        yield stream_event
                 continue
             messages.append(OpenAIToolMessageParam(tool_call_id=call_id, content=content))
 

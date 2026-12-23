@@ -131,6 +131,7 @@ from ogx_api import (
 from ogx_api.inference import ServiceTier
 
 from .citations import CitationRewriter
+from .tool_executor import StartedToolCall, parse_tool_arguments
 from .truncation import build_turn_groups as _build_turn_groups
 from .truncation import drop_oldest_turn
 from .truncation import is_context_length_error as _is_context_length_error
@@ -271,6 +272,9 @@ class _ContextLengthRetryError(Exception):
 _SERVER_SIDE_BUILTIN_TOOL_NAMES = frozenset({"web_search", "file_search"})
 
 _MAX_HALLUCINATED_TOOL_RETRIES = 3
+
+# Web calls of one round that run at once; llm-web-search has no limit of its own.
+_MAX_CONCURRENT_WEB_CALLS = 3
 
 # Request metadata with each tool's call limit for one response, as "name=n,name=n".
 TOOL_LIMITS_METADATA_KEY = "avey_tool_limits"
@@ -760,14 +764,11 @@ class StreamingResponseOrchestrator:
         for _ in range(self.max_infer_iters):
             ic = _InferenceResult()
             try:
-                async for event in self._run_inference_loop(
-                    messages,
-                    output_messages,
-                    chat_tool_choice,
-                    allowed_tool_names,
-                    ic,
-                ):
-                    yield event
+                async with aclosing(
+                    self._run_inference_loop(messages, output_messages, chat_tool_choice, allowed_tool_names, ic)
+                ) as loop_events:
+                    async for event in loop_events:
+                        yield event
                 inference_succeeded = True
             except ModelNotFoundError:
                 raise
@@ -846,7 +847,7 @@ class StreamingResponseOrchestrator:
         chat_tool_choice: str | dict[str, Any] | None,
         allowed_tool_names: set[str] | None,
         ic: _InferenceResult,
-    ) -> AsyncIterator[OpenAIResponseObjectStream]:
+    ) -> AsyncGenerator[OpenAIResponseObjectStream, None]:
         """Run the streaming inference while-True loop, yielding events as we go.
 
         Populates ``ic`` with the final result for inspection by the caller.
@@ -1121,14 +1122,18 @@ class StreamingResponseOrchestrator:
                         )
                 # Execute tool calls and coordinate results
                 executed_before = self.accumulated_builtin_tool_calls
-                async for stream_event in self._coordinate_tool_execution(
-                    function_tool_calls,
-                    non_function_tool_calls,
-                    completion_result_data,
-                    output_messages,
-                    next_turn_messages,
-                ):
-                    yield stream_event
+                # Closed here, not by the finalizer later, so a round's web calls stop before aclose() returns.
+                async with aclosing(
+                    self._coordinate_tool_execution(
+                        function_tool_calls,
+                        non_function_tool_calls,
+                        completion_result_data,
+                        output_messages,
+                        next_turn_messages,
+                    )
+                ) as round_events:
+                    async for stream_event in round_events:
+                        yield stream_event
                 messages = next_turn_messages
                 if force_answer:
                     break
@@ -2219,141 +2224,79 @@ class StreamingResponseOrchestrator:
         output_messages: list[OpenAIResponseOutput],
         next_turn_messages: list,
         approval_request_id: str | None = None,
-    ) -> AsyncIterator[OpenAIResponseObjectStream]:
+    ) -> AsyncGenerator[OpenAIResponseObjectStream, None]:
         """Coordinate execution of both function and non-function tool calls.
 
         completion_result_data is None and approval_request_id set for a call that an approval response released.
         """
         tool_call_item_ids = completion_result_data.tool_call_item_ids if completion_result_data else {}
         response_tool_calls = completion_result_data.tool_calls if completion_result_data else {}
-        # Execute non-function tool calls
+        # Decide every call first, in order and from the same counters, so limits skip exactly the same calls.
+        decisions: list[tuple[str, Any, str | None]] = []
         for tool_call in non_function_tool_calls:
             limit_key = self._tool_limit_key(tool_call.function.name, tool_call.function.arguments)
             if limit_key is not None and self._limit_reached(limit_key):
                 # Past this tool's own limit: skipped, counted toward neither budget.
-                limit = self.tool_limits[limit_key]
-                logger.info("Ignoring tool call since its tool reached its limit", tool=limit_key, limit=limit)
-                next_turn_messages.append(
-                    OpenAIToolMessageParam(
-                        content=f"Tool call skipped: the {limit_key} call limit ({limit}) for this response "
-                        "was reached. Answer without it.",
+                decisions.append(("tool_limit", tool_call, limit_key))
+            elif self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls:
+                decisions.append(("max_tool_calls", tool_call, limit_key))
+            else:
+                # Track number of calls made to built-in and mcp tools
+                self.accumulated_builtin_tool_calls += 1
+                if limit_key:
+                    self.tool_calls_by_key[limit_key] = self.tool_calls_by_key.get(limit_key, 0) + 1
+                decisions.append(("run", tool_call, limit_key))
+
+        started: dict[int, StartedToolCall] = {}
+        try:
+            self._start_web_calls(decisions, started)
+            for position, (decision, tool_call, limit_key) in enumerate(decisions):
+                if decision == "tool_limit":
+                    assert limit_key is not None
+                    limit = self.tool_limits[limit_key]
+                    logger.info("Ignoring tool call since its tool reached its limit", tool=limit_key, limit=limit)
+                    next_turn_messages.append(
+                        OpenAIToolMessageParam(
+                            content=f"Tool call skipped: the {limit_key} call limit ({limit}) for this response "
+                            "was reached. Answer without it.",
+                            tool_call_id=tool_call.id,
+                        )
+                    )
+                    if limit_key not in self.tool_limits_reported:
+                        self.tool_limits_reported.add(limit_key)
+                        async for event in self._add_tool_limit_reached(limit_key, limit, output_messages):
+                            yield event
+                    continue
+                # if total calls made to built-in and mcp tools exceed max_tool_calls
+                # then create a tool response message indicating the call was skipped
+                if decision == "max_tool_calls":
+                    logger.info(
+                        "Ignoring built-in and mcp tool call since reached the limit",
+                        max_tool_calls=self.max_tool_calls,
+                    )
+                    skipped_call_message = OpenAIToolMessageParam(
+                        content=f"Tool call skipped: maximum tool calls limit ({self.max_tool_calls}) reached.",
                         tool_call_id=tool_call.id,
                     )
-                )
-                if limit_key not in self.tool_limits_reported:
-                    self.tool_limits_reported.add(limit_key)
-                    async for event in self._add_tool_limit_reached(limit_key, limit, output_messages):
-                        yield event
-                continue
-            # if total calls made to built-in and mcp tools exceed max_tool_calls
-            # then create a tool response message indicating the call was skipped
-            if self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls:
-                logger.info(
-                    "Ignoring built-in and mcp tool call since reached the limit", max_tool_calls=self.max_tool_calls
-                )
-                skipped_call_message = OpenAIToolMessageParam(
-                    content=f"Tool call skipped: maximum tool calls limit ({self.max_tool_calls}) reached.",
-                    tool_call_id=tool_call.id,
-                )
-                next_turn_messages.append(skipped_call_message)
-                continue
-
-            # Find the item_id for this tool call
-            matching_item_id = None
-            held_events: list[OpenAIResponseObjectStream] = []
-            for index, item_id in tool_call_item_ids.items():
-                response_tool_call = response_tool_calls.get(index)
-                if response_tool_call and response_tool_call.id == tool_call.id:
-                    matching_item_id = item_id
-                    if completion_result_data:
-                        held_events = completion_result_data.held_argument_events.get(index, [])
-                    break
-
-            # Use a fallback item_id if not found
-            if not matching_item_id:
-                matching_item_id = f"tc_{uuid.uuid4()}"
-
-            self.sequence_number += 1
-            if tool_call.function.name and tool_call.function.name in self.mcp_tool_to_server:
-                item: OpenAIResponseOutput = OpenAIResponseOutputMessageMCPCall(
-                    arguments="",
-                    name=tool_call.function.name,
-                    id=matching_item_id,
-                    server_label=self.mcp_tool_to_server[tool_call.function.name].server_label,
-                    approval_request_id=approval_request_id,
-                )
-            elif tool_call.function.name == "web_search":
-                item = OpenAIResponseOutputMessageWebSearchToolCall(
-                    id=matching_item_id,
-                    status="in_progress",
-                )
-            elif tool_call.function.name == "file_search":
-                item = OpenAIResponseOutputMessageFileSearchToolCall(
-                    id=matching_item_id,
-                    status="in_progress",
-                    queries=[tool_call.function.arguments or ""],
-                )
-            else:
-                raise ValueError(f"Unsupported tool call: {tool_call.function.name}")
-
-            yield OpenAIResponseObjectStreamResponseOutputItemAdded(
-                response_id=self.response_id,
-                item=item,
-                output_index=len(output_messages),
-                sequence_number=self.sequence_number,
-            )
-            for held_event in held_events:
-                self.sequence_number += 1
-                yield held_event.model_copy(
-                    update={"sequence_number": self.sequence_number, "output_index": len(output_messages)}
-                )
-
-            # Execute tool call with streaming
-            tool_call_log = None
-            tool_response_message = None
-            self.tool_calls_attempted += 1
-            async for result in self.tool_executor.execute_tool_call(
-                tool_call,
-                self.ctx,
-                self.sequence_number,
-                len(output_messages),
-                matching_item_id,
-                self.mcp_tool_to_server,
-            ):
-                if result.stream_event:
-                    # Forward streaming events
-                    self.sequence_number = result.sequence_number
-                    yield result.stream_event
-
-                if result.final_output_message is not None:
-                    tool_call_log = result.final_output_message
-                    tool_response_message = result.final_input_message
-                    self.sequence_number = result.sequence_number
-                    if result.citation_files:
-                        self.citation_files.update(result.citation_files)
-
-            if tool_call_log:
-                if isinstance(tool_call_log, OpenAIResponseOutputMessageMCPCall):
-                    tool_call_log.approval_request_id = approval_request_id
-                output_messages.append(tool_call_log)
-
-                # Emit output_item.done event for completed non-function tool call
-                if matching_item_id:
-                    self.sequence_number += 1
-                    yield OpenAIResponseObjectStreamResponseOutputItemDone(
-                        response_id=self.response_id,
-                        item=tool_call_log,
-                        output_index=len(output_messages) - 1,
-                        sequence_number=self.sequence_number,
+                    next_turn_messages.append(skipped_call_message)
+                    continue
+                async with aclosing(
+                    self._finish_tool_call(
+                        tool_call,
+                        started.get(position),
+                        completion_result_data,
+                        output_messages,
+                        next_turn_messages,
+                        approval_request_id,
                     )
-
-            if tool_response_message:
-                next_turn_messages.append(tool_response_message)
-
-            # Track number of calls made to built-in and mcp tools
-            self.accumulated_builtin_tool_calls += 1
-            if limit_key:
-                self.tool_calls_by_key[limit_key] = self.tool_calls_by_key.get(limit_key, 0) + 1
+                ) as events:
+                    async for event in events:
+                        yield event
+        finally:
+            for call in started.values():
+                call.task.cancel()
+            if started:
+                await asyncio.gather(*(call.task for call in started.values()), return_exceptions=True)
 
         # Execute function tool calls (client-side)
         for tool_call in function_tool_calls:
@@ -2387,6 +2330,142 @@ class StreamingResponseOrchestrator:
                 output_index=len(output_messages) - 1,
                 sequence_number=self.sequence_number,
             )
+
+    def _start_web_calls(
+        self, decisions: list[tuple[str, Any, str | None]], started: dict[int, StartedToolCall]
+    ) -> None:
+        """Start the network part of a round's web calls as tasks; with fewer than two there is nothing to overlap."""
+        runnable: list[tuple[int, Any, dict[str, Any]]] = []
+        for position, (decision, tool_call, _) in enumerate(decisions):
+            name = tool_call.function.name
+            if decision != "run" or name != "web_search" or name in self.mcp_tool_to_server or not tool_call.id:
+                continue
+            kwargs, parse_error = parse_tool_arguments(tool_call.function.arguments)
+            if parse_error is None:
+                runnable.append((position, tool_call, kwargs))
+        if len(runnable) < 2:
+            return
+        semaphore = asyncio.Semaphore(_MAX_CONCURRENT_WEB_CALLS)
+        for position, tool_call, kwargs in runnable:
+            # The task copies this context, so its execute_tool span and baggage stay this request's.
+            task = asyncio.create_task(self._run_web_call(semaphore, tool_call.function.name, kwargs, tool_call.id))
+            started[position] = StartedToolCall(kwargs=kwargs, task=task)
+
+    async def _run_web_call(
+        self, semaphore: asyncio.Semaphore, name: str, kwargs: dict[str, Any], tool_call_id: str
+    ) -> tuple[Exception | None, Any] | Exception:
+        async with semaphore:
+            try:
+                outcome: tuple[Exception | None, Any] = await self.tool_executor._execute_tool(
+                    name, kwargs, self.ctx, self.mcp_tool_to_server, tool_call_id=tool_call_id
+                )
+                return outcome
+            except Exception as e:  # re-raised at the call's position, as when calls run one at a time
+                return e
+
+    async def _finish_tool_call(
+        self,
+        tool_call: Any,
+        started: StartedToolCall | None,
+        completion_result_data: ChatCompletionResult | None,
+        output_messages: list[OpenAIResponseOutput],
+        next_turn_messages: list,
+        approval_request_id: str | None,
+    ) -> AsyncGenerator[OpenAIResponseObjectStream, None]:
+        tool_call_item_ids = completion_result_data.tool_call_item_ids if completion_result_data else {}
+        response_tool_calls = completion_result_data.tool_calls if completion_result_data else {}
+        # Find the item_id for this tool call
+        matching_item_id = None
+        held_events: list[OpenAIResponseObjectStream] = []
+        for index, item_id in tool_call_item_ids.items():
+            response_tool_call = response_tool_calls.get(index)
+            if response_tool_call and response_tool_call.id == tool_call.id:
+                matching_item_id = item_id
+                if completion_result_data:
+                    held_events = completion_result_data.held_argument_events.get(index, [])
+                break
+
+        # Use a fallback item_id if not found
+        if not matching_item_id:
+            matching_item_id = f"tc_{uuid.uuid4()}"
+
+        self.sequence_number += 1
+        if tool_call.function.name and tool_call.function.name in self.mcp_tool_to_server:
+            item: OpenAIResponseOutput = OpenAIResponseOutputMessageMCPCall(
+                arguments="",
+                name=tool_call.function.name,
+                id=matching_item_id,
+                server_label=self.mcp_tool_to_server[tool_call.function.name].server_label,
+                approval_request_id=approval_request_id,
+            )
+        elif tool_call.function.name == "web_search":
+            item = OpenAIResponseOutputMessageWebSearchToolCall(
+                id=matching_item_id,
+                status="in_progress",
+            )
+        elif tool_call.function.name == "file_search":
+            item = OpenAIResponseOutputMessageFileSearchToolCall(
+                id=matching_item_id,
+                status="in_progress",
+                queries=[tool_call.function.arguments or ""],
+            )
+        else:
+            raise ValueError(f"Unsupported tool call: {tool_call.function.name}")
+
+        yield OpenAIResponseObjectStreamResponseOutputItemAdded(
+            response_id=self.response_id,
+            item=item,
+            output_index=len(output_messages),
+            sequence_number=self.sequence_number,
+        )
+        for held_event in held_events:
+            self.sequence_number += 1
+            yield held_event.model_copy(
+                update={"sequence_number": self.sequence_number, "output_index": len(output_messages)}
+            )
+
+        # Execute tool call with streaming
+        tool_call_log = None
+        tool_response_message = None
+        self.tool_calls_attempted += 1
+        async for result in self.tool_executor.execute_tool_call(
+            tool_call,
+            self.ctx,
+            self.sequence_number,
+            len(output_messages),
+            matching_item_id,
+            self.mcp_tool_to_server,
+            started=started,
+        ):
+            if result.stream_event:
+                # Forward streaming events
+                self.sequence_number = result.sequence_number
+                yield result.stream_event
+
+            if result.final_output_message is not None:
+                tool_call_log = result.final_output_message
+                tool_response_message = result.final_input_message
+                self.sequence_number = result.sequence_number
+                if result.citation_files:
+                    self.citation_files.update(result.citation_files)
+
+        if tool_call_log:
+            if isinstance(tool_call_log, OpenAIResponseOutputMessageMCPCall):
+                tool_call_log.approval_request_id = approval_request_id
+            output_messages.append(tool_call_log)
+
+            # Emit output_item.done event for completed non-function tool call
+            if matching_item_id:
+                self.sequence_number += 1
+                yield OpenAIResponseObjectStreamResponseOutputItemDone(
+                    response_id=self.response_id,
+                    item=tool_call_log,
+                    output_index=len(output_messages) - 1,
+                    sequence_number=self.sequence_number,
+                )
+
+        if tool_response_message:
+            next_turn_messages.append(tool_response_message)
 
     async def _add_tool_limit_reached(
         self, tool: str, limit: int, output_messages: list[OpenAIResponseOutput]
@@ -2727,10 +2806,13 @@ class StreamingResponseOrchestrator:
                 content = f"Tool call not run: the tool '{request.name}' is not available in this response."
             else:
                 logger.info("Approval granted; running the approved call", approval_request_id=request.id)
-                async for stream_event in self._coordinate_tool_execution(
-                    [], [tool_call], None, output_messages, messages, approval_request_id=request.id
-                ):
-                    yield stream_event
+                async with aclosing(
+                    self._coordinate_tool_execution(
+                        [], [tool_call], None, output_messages, messages, approval_request_id=request.id
+                    )
+                ) as approved_events:
+                    async for stream_event in approved_events:
+                        yield stream_event
                 continue
             messages.append(OpenAIToolMessageParam(tool_call_id=call_id, content=content))
 

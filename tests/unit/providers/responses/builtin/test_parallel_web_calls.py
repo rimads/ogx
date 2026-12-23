@@ -41,8 +41,18 @@ _CALC_URL = "http://calc.example.com/mcp/calc"
 _ANSWER = "The answer."
 
 
-async def _sequential(self, function_tool_calls, non_function_tool_calls, crd, output_messages, next_turn_messages):
+async def _sequential(
+    self,
+    function_tool_calls,
+    non_function_tool_calls,
+    crd,
+    output_messages,
+    next_turn_messages,
+    approval_request_id=None,
+):
     """Reference: the loop as it was before web calls overlapped, one call at a time."""
+    tool_call_item_ids = crd.tool_call_item_ids if crd else {}
+    response_tool_calls = crd.tool_calls if crd else {}
     for tool_call in non_function_tool_calls:
         limit_key = self._tool_limit_key(tool_call.function.name, tool_call.function.arguments)
         if limit_key is not None and self._limit_reached(limit_key):
@@ -68,17 +78,24 @@ async def _sequential(self, function_tool_calls, non_function_tool_calls, crd, o
             )
             continue
         item_id = None
-        for index, candidate in crd.tool_call_item_ids.items():
-            response_tool_call = crd.tool_calls.get(index)
+        held_events = []
+        for index, candidate in tool_call_item_ids.items():
+            response_tool_call = response_tool_calls.get(index)
             if response_tool_call and response_tool_call.id == tool_call.id:
                 item_id = candidate
+                if crd:
+                    held_events = crd.held_argument_events.get(index, [])
                 break
         item_id = item_id or f"tc_{uuid.uuid4()}"
         self.sequence_number += 1
         name = tool_call.function.name
         if name and name in self.mcp_tool_to_server:
             item = streaming.OpenAIResponseOutputMessageMCPCall(
-                arguments="", name=name, id=item_id, server_label=self.mcp_tool_to_server[name].server_label
+                arguments="",
+                name=name,
+                id=item_id,
+                server_label=self.mcp_tool_to_server[name].server_label,
+                approval_request_id=approval_request_id,
             )
         elif name == "web_search":
             item = streaming.OpenAIResponseOutputMessageWebSearchToolCall(id=item_id, status="in_progress")
@@ -94,6 +111,11 @@ async def _sequential(self, function_tool_calls, non_function_tool_calls, crd, o
             output_index=len(output_messages),
             sequence_number=self.sequence_number,
         )
+        for held_event in held_events:
+            self.sequence_number += 1
+            yield held_event.model_copy(
+                update={"sequence_number": self.sequence_number, "output_index": len(output_messages)}
+            )
         log = message = None
         self.tool_calls_attempted += 1
         async for result in self.tool_executor.execute_tool_call(
@@ -108,6 +130,8 @@ async def _sequential(self, function_tool_calls, non_function_tool_calls, crd, o
                 if result.citation_files:
                     self.citation_files.update(result.citation_files)
         if log:
+            if isinstance(log, streaming.OpenAIResponseOutputMessageMCPCall):
+                log.approval_request_id = approval_request_id
             output_messages.append(log)
             self.sequence_number += 1
             yield streaming.OpenAIResponseObjectStreamResponseOutputItemDone(
@@ -121,7 +145,9 @@ async def _sequential(self, function_tool_calls, non_function_tool_calls, crd, o
         self.accumulated_builtin_tool_calls += 1
         if limit_key:
             self.tool_calls_by_key[limit_key] = self.tool_calls_by_key.get(limit_key, 0) + 1
-    async for event in PARALLEL(self, function_tool_calls, [], crd, output_messages, next_turn_messages):
+    async for event in PARALLEL(
+        self, function_tool_calls, [], crd, output_messages, next_turn_messages, approval_request_id
+    ):
         yield event
 
 

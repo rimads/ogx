@@ -9767,10 +9767,10 @@ components:
         type:
           type: string
           enum:
-          - find
           - find_in_page
+          - find
           title: Type
-          default: find
+          default: find_in_page
         url:
           type: string
           title: Url

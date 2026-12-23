@@ -81,7 +81,7 @@ class TestWebSearchToolCallWithFindAction:
         )
 
         assert tool_call.action is not None
-        assert tool_call.action.type == "find"
+        assert tool_call.action.type == "find_in_page"
         assert tool_call.action.url == "https://example.com/page"
         assert tool_call.action.pattern == "search pattern"
 
@@ -177,14 +177,14 @@ class TestWebSearchToolCallSerialization:
         )
         data = tool_call.model_dump()
 
-        assert data["action"]["type"] == "find"
+        assert data["action"]["type"] == "find_in_page"
         assert data["action"]["url"] == "https://example.com/page"
         assert data["action"]["pattern"] == "find this"
 
 
 class TestFindActionInputTypes:
     @pytest.mark.parametrize("action_type", ["find", "find_in_page"])
-    def test_both_types_accepted_and_emitted_as_find(self, action_type):
+    def test_both_types_accepted_and_emitted_as_find_in_page(self, action_type):
         tool_call = OpenAIResponseOutputMessageWebSearchToolCall.model_validate(
             {
                 "id": "ws_011",
@@ -195,7 +195,11 @@ class TestFindActionInputTypes:
         )
 
         assert isinstance(tool_call.action, WebSearchActionFind)
-        assert tool_call.model_dump()["action"] == {"type": "find", "url": "https://example.com/page", "pattern": "p"}
+        assert tool_call.model_dump()["action"] == {
+            "type": "find_in_page",
+            "url": "https://example.com/page",
+            "pattern": "p",
+        }
 
 
 class _DiscriminatedAction(BaseModel):
@@ -205,15 +209,15 @@ class _DiscriminatedAction(BaseModel):
 
 class TestFindActionInDiscriminatedUnion:
     @pytest.mark.parametrize("action_type", ["find", "find_in_page"])
-    def test_discriminated_union_builds_and_emits_find(self, action_type):
+    def test_discriminated_union_builds_and_emits_find_in_page(self, action_type):
         model = _DiscriminatedAction.model_validate(
             {"action": {"type": action_type, "url": "https://example.com/page", "pattern": "p"}}
         )
 
         assert isinstance(model.action, WebSearchActionFind)
-        assert model.action.type == "find"
-        assert model.model_dump()["action"]["type"] == "find"
-        assert '"type":"find"' in model.model_dump_json()
+        assert model.action.type == "find_in_page"
+        assert model.model_dump()["action"]["type"] == "find_in_page"
+        assert '"type":"find_in_page"' in model.model_dump_json()
 
     def test_discriminated_union_still_routes_other_actions(self):
         model = _DiscriminatedAction.model_validate({"action": {"type": "open_page", "url": "https://example.com"}})
@@ -221,6 +225,6 @@ class TestFindActionInDiscriminatedUnion:
         assert isinstance(model.action, WebSearchActionOpenPage)
 
     def test_direct_construction_normalises(self):
-        action = WebSearchActionFind(type="find_in_page", url="https://example.com/page", pattern="p")
+        action = WebSearchActionFind(type="find", url="https://example.com/page", pattern="p")
 
-        assert action.model_dump()["type"] == "find"
+        assert action.model_dump()["type"] == "find_in_page"

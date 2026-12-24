@@ -34,22 +34,6 @@ from ogx_api import (
 
 Annotation = OpenAIResponseAnnotationCitation | OpenAIResponseAnnotationFileCitation
 
-# Sent on every inference call that has numbers to cite. Each rule names a marker the rewriter leaves as text or a
-# form models used instead of [N].
-CITATION_INSTRUCTION = (
-    "Sources from searches and page reads, in this reply or earlier ones, are listed with a number in square "
-    "brackets, like [3]. Cite them only this way; each number becomes a link for the reader.\n"
-    "- Put the number at the end of the sentence, bullet or table cell it supports, after a space and before "
-    "the full stop: 'A fact [3].'\n"
-    "- One number per bracket: [3] or [3][7], never [3, 7] or [3-7].\n"
-    "- Never put a number at the start of a line, after a heading, or just before or after a colon.\n"
-    "- Use only listed numbers.\n"
-    "- Write [3] with these exact characters in every language, never [٣] or [مصدر 3]: "
-    "'تقع المدينة على ساحل البحر [2].'\n"
-    "- Write no links, URLs or list of sources. You may name a source in the sentence, but cite it by its "
-    "number. When asked to keep or list the sources, cite each claim by number instead."
-)
-
 _MAX_URL_CHARS = 2048
 # Past this many links an answer keeps its markers as text, so a long URL cited many times stays cheap.
 _MAX_LINKS = 64
@@ -362,21 +346,6 @@ class CitationRegistry:
                 number = int(line["number"])
                 if (source := self.sources.get(number)) and source.url == line["url"]:
                     yield number
-
-    def with_instruction(self, messages: list[Any]) -> list[Any]:
-        """messages with the citation instruction once, after the last tool message that lists shown numbers,
-        outside its untrusted wrap. Unchanged when none does."""
-        for i in range(len(messages) - 1, -1, -1):
-            message = messages[i]
-            if getattr(message, "role", None) == "tool" and self.lists_shown(message.content):
-                content = message.content
-                instructed = (
-                    f"{content}\n\n{CITATION_INSTRUCTION}"
-                    if isinstance(content, str)
-                    else [*content, OpenAIChatCompletionContentPartTextParam(text=CITATION_INSTRUCTION)]
-                )
-                return [*messages[:i], message.model_copy(update={"content": instructed}), *messages[i + 1 :]]
-        return messages
 
     def with_numbered_links(self, messages: list[Any]) -> list[Any]:
         """messages with earlier answers' links to listed sources shown as their [n], and other links removed, so

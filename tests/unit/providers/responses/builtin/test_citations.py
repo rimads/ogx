@@ -318,7 +318,24 @@ def test_a_long_listed_line_is_read_in_linear_time():
     lines = [f"[1] Title {PY}", f"[2] {DOCS}", "[1] " + "a" * 200_000 + " ", "[1] " + "a " * 100_000 + "x\t"]
     started = time.perf_counter()
     assert [registry.lists_shown(line) for line in lines] == [True, True, False, False]
+    results = ["Title: " + "a" * 200_000, f"Title: a\nURL: {'a' * 200_000} x", "\n\nTitle: a" * 20_000]
+    assert [registry.number_titles(text, [1]) for text in results] == results
     assert time.perf_counter() - started < 0.5  # a quadratic scan takes minutes here
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "No results.",
+        f"\uff3b1\uff3d Python Downloads\nURL: {PY}\nHighlight",
+        f"Highlight\nTitle: Python Downloads\nURL: {PY}",
+        f"Title: Python Downloads\nPublished: 2026-01-01\nURL: {PY}",
+        f"Title: Python Downloads\nURL: {PY} and more",
+        f"Title: What's New\nURL: {DOCS}",  # numbered, but not by this call
+    ],
+)
+def test_text_that_is_not_a_result_of_the_call_gets_no_number(text):
+    assert _registry().number_titles(text, [1]) == text
 
 
 @pytest.mark.parametrize("seed", range(5))

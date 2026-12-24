@@ -6,7 +6,8 @@
 
 """Citations in Responses answers.
 
-web_search results and the pages the model reads are listed to it as `[N] url`, numbered across the conversation.
+web_search results and the pages the model reads are numbered across the conversation. The model sees each number in
+the result's title line, `Title: [N] title`, and in a list of `[N] url` lines after the results.
 The model cites `[N]`, and CitationRewriter replaces each cited number with ` ([domain](url))` and a url_citation
 spanning that link. file_search keeps its `<|file-id|>` markers, which the same pass removes and turns into
 file_citations.
@@ -14,7 +15,7 @@ file_citations.
 
 import ipaddress
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 from unicodedata import category, normalize
@@ -443,6 +444,15 @@ class CitationRegistry:
                     # A page that was read took a number live, in this order.
                     self.add(item.action.url, titles.get(item.action.url), listed=False)
 
+    def number_titles(self, text: str, numbers: Collection[int]) -> str:
+        """text with "[n] " before the title of each result whose URL has one of numbers."""
+
+        def numbered(head: re.Match[str]) -> str:
+            number = self.numbers.get(head["url"])
+            return f"{head[0]}[{number}] " if number in numbers else head[0]
+
+        return _RESULT_TITLE.sub(numbered, text)
+
     def source_list(self, numbers: Iterable[int]) -> str:
         # Titles are in the results already; the list only pairs each number with its URL.
         return "Sources:\n" + "\n".join(f"[{n}] {self.sources[n].url}" for n in numbers)
@@ -451,6 +461,9 @@ class CitationRegistry:
 # The function names a client replays earlier web calls under, and the line each page of a result is kept as.
 REPLAYED_WEB_CALLS = frozenset({"web_search", "web_open"})
 _REPLAYED_URL_LINE = re.compile(r"^- (?P<url>\S+)$", re.MULTILINE)
+# Where a result's title starts. The line must keep its "Title: " start and the "URL: " line after it: the gateway
+# finds results to trim by them.
+_RESULT_TITLE = re.compile(r"(?:\A|(?<=\n\n))Title: (?=[^\n]*\nURL: (?P<url>\S++)$)", re.MULTILINE)
 
 
 _PAGE_MARKER = re.compile(rf"\[(?P<numbers>{_NUMBERS})\]")

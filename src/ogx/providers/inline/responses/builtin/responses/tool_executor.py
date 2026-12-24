@@ -865,13 +865,10 @@ class ToolExecutor:
                 raise ValueError(f"Unknown result content type: {type(result_content)}")
             if function.name == "web_search" and ctx is not None and ctx.citations:
                 msg_content = map_text(msg_content, escape_markers)
-            listed = (
-                ctx.citations.source_list(cited)
-                if cited and ctx.citations and ctx.response_format.type == "text"
-                else ""
-            )
-            if listed:
-                msg_content = _append_text(msg_content, listed)
+            if cited and (citations := ctx.citations) and ctx.response_format.type == "text":
+                # Without its number on it, the model may count a new result from 1, an older source's number.
+                msg_content = map_text(msg_content, lambda text: citations.number_titles(text, cited))
+                msg_content = _append_text(msg_content, citations.source_list(cited))
             if function.name in _UNTRUSTED_CONTENT_TOOL_NAMES:
                 msg_content = _wrap_untrusted_tool_output(msg_content)
             # OpenAIToolMessageParam accepts str | list[TextParam] but we may have images

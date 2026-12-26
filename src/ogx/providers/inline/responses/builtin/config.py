@@ -299,24 +299,16 @@ class BuiltinResponsesImplConfig(BaseModel):
         "own timeouts.",
     )
 
-    reply_rules_products: list[str] = Field(
-        default_factory=list,
-        description="Products whose replies get the reply rules (reply in the user's language, keep a flood "
-        "reply short), sent as a note at the end of each inference call's messages, e.g. "
-        "['${env.OGX_REPLY_RULES_PRODUCTS:=}']. The product is the request's 'avey.product' baggage member; an "
-        "entry may be a comma-separated list, and unset or empty entries are dropped. Empty: off.",
-    )
-
     @field_validator("trusted_mcp_url_prefixes", mode="before")
     @classmethod
     def drop_empty_entries(cls, v: Any) -> Any:
         # An unset ${env.X:=} entry resolves to "" (or None with :+): that entry is off.
         return [entry for entry in v if entry] if isinstance(v, list) else v
 
-    @field_validator("soft_fail_mcp_labels", "reply_rules_products", mode="before")
+    @field_validator("soft_fail_mcp_labels", mode="before")
     @classmethod
-    def split_comma_lists(cls, v: Any) -> Any:
-        # Each entry may be one name or a comma-separated list (e.g. "calc,medret"); empty parts are dropped.
+    def split_soft_fail_labels(cls, v: Any) -> Any:
+        # Each entry may be one label or a comma-separated list (e.g. "calc,medret"); empty parts are dropped.
         if not isinstance(v, list):
             return v
         return [label.strip() for entry in v if entry for label in str(entry).split(",") if label.strip()]

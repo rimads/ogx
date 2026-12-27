@@ -29,6 +29,7 @@ from ogx_api import (
     OpenAIResponseMessage,
     OpenAIResponseOutputMessageFileSearchToolCall,
     OpenAIResponseOutputMessageFunctionToolCall,
+    OpenAIResponseOutputMessageMCPCall,
     OpenAIResponseOutputMessageWebSearchToolCall,
     WebSearchActionSearch,
 )
@@ -118,7 +119,7 @@ _FILE_PREFIX = r"(?:f(?:i(?:l(?:e(?:-[A-Za-z0-9_-]{0,64})?)?)?)?)?"
 _HOLD = re.compile(
     r"(?<!`)`{1,2}\Z"
     rf"| ?(?:\(?(?:<(?:\|{_FILE_PREFIX}(?:\|>?)?)?|\[{_FILE_PREFIX}\]?|\({_FILE_PREFIX}\)?))?\Z"
-    rf"|\[(?:{_NUMBER}(?:, ?(?:{_NUMBER})?){{0,5}}(?:\](?s:.)?)?)?\Z"
+    rf"| ?\(?\[(?:{_NUMBER}(?:, ?(?:{_NUMBER})?){{0,5}}(?:\](?s:.)?)?)?\Z"
 )
 # Links the model writes itself, checked when web citations are on: [text](url) or ![alt](url), alone or in
 # parentheses, an autolink <url>, or a bare URL. Each part has a fixed bound and repeats possessively, so a run of
@@ -303,6 +304,9 @@ class CitationRegistry:
     file_search labels its chunks [1], [2], ... in each search until the conversation has a web number. From then
     on its labels start above every number shown so far, and new web numbers always do, so no number names two
     things. Only numbers listed to the model in this request are cited; the rest only keep the count.
+
+    An MCP tool may answer with a list of its own, "1. ...", and the model may cite an item as [1]. From then on
+    those numbers cite only sources a web call of this response listed, and new web numbers start above them.
     """
 
     def __init__(self) -> None:
@@ -310,6 +314,9 @@ class CitationRegistry:
         self.sources: dict[int, WebSource] = {}
         self.shown = 0
         self.listed: set[int] = set()
+        # The numbers web calls of this response listed, and those of the lists its MCP tools returned.
+        self._live: set[int] = set()
+        self._tool_items: set[int] = set()
         # The numbers each URL names once normalised, and the normalised URLs the user or operator wrote.
         self._named: dict[str, list[int]] = {}
         self._given: set[str] = set()
@@ -330,10 +337,22 @@ class CitationRegistry:
             self._named.setdefault(_match_key(checked), []).append(number)
         if listed:
             self.listed.add(number)
+            self._live.add(number)
         if number in self.sources and self.sources[number].title != self.sources[number].label:
             return number  # the first real title stays; a domain fallback gives way to one
         self.sources[number] = WebSource.of(checked, title)
         return number
+
+    def note_tool_list(self, output: str | None, content: object = None) -> None:
+        """Keep new web numbers above those of a list an MCP tool returned. output is what its call item stores, so
+        the next turn counts the same; content, given for a call of this response, is the result the model reads."""
+        self.shown = max(self.shown, *_list_items(output or ""), 0)
+        for text in _texts(content):
+            self._tool_items.update(_list_items(text))
+
+    def names_tool_item(self, number: int) -> bool:
+        """Whether number may be an MCP tool's list item: no web call of this response listed it."""
+        return number in self._tool_items and number not in self._live
 
     def add_page(self, url: object, title: object, asked: object = None) -> int | None:
         """The number of a page that was read, listed like a search result. The URL the model asked for, which
@@ -446,7 +465,7 @@ class CitationRegistry:
         return _REPLAYED_URL_LINE.sub(numbered, text)
 
     def cited(self, number: int) -> WebSource | None:
-        return self.sources.get(number) if number in self.listed else None
+        return self.sources.get(number) if number in self.listed and not self.names_tool_item(number) else None
 
     def cited_url(self, url: str) -> WebSource | None:
         """The listed source url names: as the tool returned it, as the target of a link that cites it, or as
@@ -479,6 +498,8 @@ class CitationRegistry:
             if isinstance(item, OpenAIResponseOutputMessageFunctionToolCall) and item.name in REPLAYED_WEB_CALLS:
                 for url in replayed_urls(outputs.get(item.call_id)):
                     self.add(url, None, listed=False)
+            elif isinstance(item, OpenAIResponseOutputMessageMCPCall):
+                self.note_tool_list(item.output)
             elif isinstance(item, OpenAIResponseOutputMessageFileSearchToolCall):
                 self.label_chunks(len(item.results or []))
             elif isinstance(item, OpenAIResponseOutputMessageWebSearchToolCall):
@@ -512,6 +533,11 @@ _RESULT_TITLE = re.compile(r"(?:\A|(?<=\n\n))Title: (?=[^\n]*\nURL: (?P<url>\S++
 
 
 _PAGE_MARKER = re.compile(rf"\[(?P<numbers>{_NUMBERS})\]")
+_LIST_ITEM = re.compile(r"^(?P<number>[1-9][0-9]?)\. (?=\S)", re.MULTILINE)
+
+
+def _list_items(text: str) -> list[int]:
+    return [int(item["number"]) for item in _LIST_ITEM.finditer(text)]
 
 
 def escape_markers(text: str) -> str:
@@ -635,14 +661,15 @@ class CitationRewriter:
             if match is None:
                 self._emit(buf[i:end])
                 break
+            if not self._code and match["numbers"]:
+                i = self._marker(match, i)
+                continue
             self._emit(buf[i : match.start()])
             if match["pipe"] or match["bracket"] or match["round"]:
                 self._file(match)
             elif self._code:
                 self._code = 0
                 self._emit(match[0])
-            elif match["numbers"]:
-                self._web(match)
             elif match["ticks"]:
                 self._code = min(len(match["ticks"]), 3)
                 self._emit(match[0])
@@ -678,9 +705,31 @@ class CitationRewriter:
             return False
         return "," not in match["numbers"] or after[1:] in ("", "[", "\r", "\n")
 
+    def _marker(self, match: re.Match[str], start: int) -> int:
+        """The text from start and the web marker after it. One that cites only an MCP tool's list items is left
+        out, with the space before it and the parentheses around it. Returns where it ends in _buf."""
+        text = self._buf[start : match.start()]
+        wrap = "(" if text.endswith("(") and self._buf[match.end() : match.end() + 1] == ")" else ""
+        space = " " if text.removesuffix(wrap).endswith(" ") else ""
+        self._emit(text.removesuffix(space + wrap))
+        before = self._save()
+        self._emit(space + wrap)
+        if self._only_tool_items(match) and (cites := self._cites(match)) is not False:
+            self._restore(before)
+            return match.end() + (cites is None)
+        self._web(match)
+        return match.end()
+
+    def _only_tool_items(self, match: re.Match[str]) -> bool:
+        """Whether all of a web marker's numbers may be an MCP tool's list items."""
+        sources = self._sources
+        return sources is not None and all(sources.names_tool_item(int(n)) for n in match["numbers"].split(","))
+
     def _web(self, match: re.Match[str], linked: WebSource | None = None) -> None:
         """A web marker; linked is a source the link just before it cites already."""
         numbers = [int(n) for n in match["numbers"].split(",")]
+        if self._sources is not None:
+            numbers = [n for n in numbers if not self._sources.names_tool_item(n)] or numbers
         sources = [s for n in numbers if self._sources and (s := self._sources.cited(n))]
         cites = self._cites(match)
         complete = len(sources) == len(numbers)
@@ -748,7 +797,8 @@ class CitationRewriter:
             self._chip(source)
             self._emit(trailing + match["closers"])
         for marker in _MARKERS.finditer(self._buf, match.start("cited"), match.end()):
-            self._web(marker, linked=source)
+            if not self._only_tool_items(marker) or self._cites(marker) is False:
+                self._web(marker, linked=source)
         return match.end()
 
     def _cited_again(self, source: WebSource, match: re.Match[str]) -> bool:

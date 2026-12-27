@@ -399,7 +399,6 @@ class ToolExecutor:
         self,
         query: str,
         response_file_search_tool: OpenAIResponseInputToolFileSearch,
-        citations: CitationRegistry | None = None,
     ) -> ToolInvocationResult:
         """Execute file search using vector_stores.search API with filters support."""
         search_results = []
@@ -464,7 +463,6 @@ class ToolExecutor:
         content_items.append(TextContentItem(text=header_template.format(num_chunks=len(search_results))))
 
         unique_files = set()
-        first_label = citations.label_chunks(len(search_results)) if citations else 1
         for i, result_item in enumerate(search_results):
             chunk_text = result_item.content[0].text if result_item.content else ""
             # Get file_id from attributes if result_item.file_id is empty
@@ -476,7 +474,7 @@ class ToolExecutor:
                 metadata_text += f", attributes: {result_item.attributes}"
 
             text_content = chunk_annotation_template.format(
-                index=first_label + i, metadata_text=metadata_text, file_id=file_id, chunk_text=chunk_text
+                index=i + 1, metadata_text=metadata_text, file_id=file_id, chunk_text=chunk_text
             )
             content_items.append(TextContentItem(text=text_content))
             unique_files.add(file_id)
@@ -651,7 +649,6 @@ class ToolExecutor:
                         result = await self._execute_file_search_via_vector_store(
                             query=query,
                             response_file_search_tool=response_file_search_tool,
-                            citations=ctx.citations,
                         )
                         _record_tool_result(span, result)
             elif function_name == "web_search":
@@ -773,8 +770,6 @@ class ToolExecutor:
                 message.error = f"Error (code {ec}): {em}"
             elif result and (content := getattr(result, "content", None)):
                 message.output = interleaved_content_as_str(content)
-                if ctx.citations:
-                    ctx.citations.note_tool_list(message.output, content)
         else:
             if function.name == "web_search":
                 message = OpenAIResponseOutputMessageWebSearchToolCall(
@@ -865,7 +860,7 @@ class ToolExecutor:
                 msg_content = content_list
             else:
                 raise ValueError(f"Unknown result content type: {type(result_content)}")
-            if function.name == "web_search" and ctx is not None and ctx.citations:
+            if ctx is not None and ctx.citations:
                 msg_content = map_text(msg_content, escape_markers)
             if cited and (citations := ctx.citations) and ctx.response_format.type == "text":
                 # Without its number on it, the model may count a new result from 1, an older source's number.
@@ -877,7 +872,7 @@ class ToolExecutor:
             # This is runtime-safe as the API accepts it, but mypy complains
             input_message = OpenAIToolMessageParam(content=msg_content, tool_call_id=tool_call_id)  # type: ignore[arg-type]
         else:
-            text = str(error_exc) if error_exc else "Tool execution failed"
+            text = escape_markers(str(error_exc)) if error_exc else "Tool execution failed"
             input_message = OpenAIToolMessageParam(content=text, tool_call_id=tool_call_id)
 
         return message, input_message

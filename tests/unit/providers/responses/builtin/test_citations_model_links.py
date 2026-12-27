@@ -97,7 +97,7 @@ def test_a_model_written_link_is_kept_only_for_a_shown_source(answer, shown, cit
         ("Bad [a](javascript:alert(1)) [b]() [c](/x) [d](//made.up/w_(x)_y)", "Bad a b c d", []),
         ("Source (https://made.up/x). Or [1](https://made.up/y).", "Source. Or.", []),
         (
-            f"See [1]({CDC}) and [[2]]({MMWR}).",
+            f"See [1]({CDC}) and [<cite:2>]({MMWR}).",
             f"See {_link(CDC, 'cdc.gov')} and {_link(MMWR, 'cdc.gov')}.",
             [CDC, MMWR],
         ),
@@ -144,12 +144,12 @@ def test_a_copied_citation_link_matches_its_escaped_target():
     escaped = AMP.replace("&", "\\&")
     assert _rewrite([f"Guide ([example.com]({escaped}))."]) == (
         f"Guide {_link(AMP, 'example.com')}.",
-        _rewrite(["Guide [3]."])[1],
+        _rewrite(["Guide <cite:3>."])[1],
     )
 
 
 def test_model_written_links_stay_when_web_citations_are_off():
-    answer = f"[CDC]({CDC}) ([cdc.gov](https://made.up/)) ![x](https://made.up/x.png) <https://made.up/> https://made.up/ [1]"
+    answer = f"[CDC]({CDC}) ([cdc.gov](https://made.up/)) ![x](https://made.up/x.png) <https://made.up/> https://made.up/ <cite:1>"
     answer += " (https://made.up/a_(b)) <ftp://made.up/> [1](https://made.up/)"
     rewriter = CitationRewriter({}, None)
     sent = "".join(rewriter.feed(c)[0] for c in answer) + rewriter.finish()[0]
@@ -174,9 +174,9 @@ def test_model_written_links_split_across_deltas():
 
 
 def test_model_written_links_count_against_the_link_limit():
-    text, cited = _model_links([f"[x]({CDC}) " * 70])
+    text, cited = _model_links([f"[x]({CDC}). " * 70])
     assert len(cited) == 64
-    assert text.endswith(f"{_link(CDC, 'cdc.gov')} " + "x " * 6)
+    assert text.endswith(f"{_link(CDC, 'cdc.gov')}. " + "x. " * 6)
 
 
 def test_a_long_link_is_held_back_only_so_far():
@@ -228,20 +228,20 @@ S3 = _link(SITE3, "nhlbi.nih.gov")
 @pytest.mark.parametrize(
     "answer,text,cited",
     [
-        (f"**{GINA}** [7]", f"**{G}**", [GINA]),
-        (f"**[{GINA}]({GINA})** [7]", f"**{G}**", [GINA]),
-        (f"**<{GINA}>** [7]", f"**{G}**", [GINA]),
-        (f"**[GINA 2026 Executive Summary]({GINA})** [7]", f"**GINA 2026 Executive Summary** {G}", [GINA]),
-        (f"- **Executive summary:** {GINA} [7]", f"- **Executive summary:** {G}", [GINA]),
-        ("**GINA 2026 Executive Summary** [7]", f"**GINA 2026 Executive Summary** {G}", [GINA]),
+        (f"**{GINA}** <cite:7>", f"**{G}**", [GINA]),
+        (f"**[{GINA}]({GINA})** <cite:7>", f"**{G}**", [GINA]),
+        (f"**<{GINA}>** <cite:7>", f"**{G}**", [GINA]),
+        (f"**[GINA 2026 Executive Summary]({GINA})** <cite:7>", f"**GINA 2026 Executive Summary {G}**", [GINA]),
+        (f"- **Executive summary:** {GINA} <cite:7>", f"- **Executive summary:** {G}", [GINA]),
+        ("**GINA 2026 Executive Summary** <cite:7>", f"**GINA 2026 Executive Summary** {G}", [GINA]),
         (f"**{GINA}**", f"**{G}**", [GINA]),
         (f"*[ginasthma.org]({GINA})*", f"*{G}*", [GINA]),
-        (f"**{GINA}** [3]", f"**{G}** {S3}", [GINA, SITE3]),
-        (f"**[GINA]({GINA})** [7][3] next.", f"**GINA** {G} {S3} next.", [GINA, SITE3]),
-        (f"**{GINA}** [3][7].", f"**{G}** {S3}.", [GINA, SITE3]),
-        (f"See {GINA} [7] and more.", f"See {G} and more.", [GINA]),
-        (f"See {GINA}. [7]", f"See {G}. {G}", [GINA, GINA]),
-        (f"See {GINA} [7]-x", f"See {G} [7]-x", [GINA]),
+        (f"**{GINA}** <cite:3>", f"**{G}** {S3}", [GINA, SITE3]),
+        (f"**[GINA]({GINA})** <cite:7><cite:3> next.", f"**GINA {G}** {S3} next.", [GINA, SITE3]),
+        (f"**{GINA}** <cite:3><cite:7>.", f"**{G}** {S3}.", [GINA, SITE3]),
+        (f"See {GINA} <cite:7> and more.", f"See {G} and more.", [GINA]),
+        (f"See {GINA}. <cite:7>", f"See {G}. {G}", [GINA, GINA]),
+        (f"See {GINA} <cite:7>-x", f"See {G}-x", [GINA]),
         (f"See [GINA]({GINA}) [7](https://made.up/)", f"See GINA {G}", [GINA]),
     ],
 )
@@ -250,7 +250,12 @@ def test_a_link_cited_again_by_its_number_gives_one_citation(answer, text, cited
 
 
 @pytest.mark.parametrize(
-    "answer", [f"**{GINA}** [7]", f"**[GINA 2026 Executive Summary]({GINA})** [7]", f"**{GINA}** [7][3] next."]
+    "answer",
+    [
+        f"**{GINA}** <cite:7>",
+        f"**[GINA 2026 Executive Summary]({GINA})** <cite:7>",
+        f"**{GINA}** <cite:7><cite:3> next.",
+    ],
 )
 def test_a_link_cited_again_gives_one_citation_at_any_split(answer):
     whole = _gina([answer])
@@ -260,9 +265,9 @@ def test_a_link_cited_again_gives_one_citation_at_any_split(answer):
 
 
 def test_a_number_dropped_after_its_link_does_not_count_against_the_link_limit():
-    text, cited = _gina(["Fact [1]. " * 63 + f"[GINA]({GINA}) [7] [3]."])
+    text, cited = _gina(["Fact <cite:1>. " * 63 + f"[GINA]({GINA}) <cite:7> <cite:3>."])
     assert cited == ["https://site1.example.com/"] * 63 + [GINA]
-    assert text.endswith(f"GINA {G} [3].")
+    assert text.endswith(f"GINA {G}.")
 
 
 STAGING_ANSWER = (
@@ -285,15 +290,18 @@ def _history_registry() -> CitationRegistry:
 @pytest.mark.parametrize(
     "earlier,shown",
     [
-        (STAGING_ANSWER, "RSV vaccination is recommended for everyone in this age group [1][2]."),
-        (STAGING_SOURCES, "Sources: CDC RSV Vaccine Guidance for Adults [1]; ACIP/MMWR recommendations [2]"),
-        (f"| RSV | [CDC guidance]({CDC}) • [ACIP/MMWR]({MMWR}) |", "| RSV | CDC guidance [1] • ACIP/MMWR [2] |"),
-        (f"Read [www.cdc.gov]({CDC}), <{MMWR}> and {CDC}.", "Read [1], [2] and [1]."),
-        (f"In the group([cdc.gov]({CDC})).", "In the group [1]."),
-        (f"Guide ([example.com]({AMP.replace('&', chr(92) + '&')})).", "Guide [3]."),
+        (STAGING_ANSWER, "RSV vaccination is recommended for everyone in this age group <cite:1><cite:2>."),
+        (STAGING_SOURCES, "Sources: CDC RSV Vaccine Guidance for Adults <cite:1>; ACIP/MMWR recommendations <cite:2>"),
+        (
+            f"| RSV | [CDC guidance]({CDC}) • [ACIP/MMWR]({MMWR}) |",
+            "| RSV | CDC guidance <cite:1> • ACIP/MMWR <cite:2> |",
+        ),
+        (f"Read [www.cdc.gov]({CDC}), <{MMWR}> and {CDC}.", "Read <cite:1>, <cite:2> and <cite:1>."),
+        (f"In the group([cdc.gov]({CDC})).", "In the group <cite:1>."),
+        (f"Guide ([example.com]({AMP.replace('&', chr(92) + '&')})).", "Guide <cite:3>."),
         ("See [the guide](https://made.up/rsv) or ([cdc.gov](https://made.up/x)).", "See the guide or (cdc.gov)."),
         ("Also https://made.up/page. And ![chart](https://made.up/x.png)", "Also. And chart"),
-        (f"Source (https://made.up/x). See [1]({CDC}) and [[2]]({MMWR}).", "Source. See [1] and [2]."),
+        (f"Source (https://made.up/x). See [1]({CDC}) and [<cite:2>]({MMWR}).", "Source. See <cite:1> and <cite:2>."),
         ("X <ftp://made.up/x> <//made.up/y> <mailto:a@made.up> https://en.wikipedia.org/wiki/A_(b) y", "X y"),
         (f"Code `[a]({CDC})` and\n```\n{CDC} https://made.up/\n```\n", None),
     ],

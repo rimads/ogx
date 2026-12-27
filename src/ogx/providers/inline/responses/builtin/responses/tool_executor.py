@@ -773,6 +773,8 @@ class ToolExecutor:
                 message.error = f"Error (code {ec}): {em}"
             elif result and (content := getattr(result, "content", None)):
                 message.output = interleaved_content_as_str(content)
+                if ctx.citations:
+                    ctx.citations.note_tool_list(message.output, content)
         else:
             if function.name == "web_search":
                 message = OpenAIResponseOutputMessageWebSearchToolCall(

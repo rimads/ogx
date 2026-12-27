@@ -26,8 +26,8 @@ from ogx.providers.inline.responses.builtin.responses.citations import (
 )
 from ogx.providers.inline.responses.builtin.responses.memory import resolve_memory_owner_id
 from ogx.providers.utils.responses.responses_store import _OpenAIResponseObjectWithInputAndMessages
-from ogx_api import ConversationItemList
-from ogx_api.inference import OpenAIUserMessageParam
+from ogx_api import ConversationItemList, TextContentItem
+from ogx_api.inference import OpenAIToolMessageParam, OpenAIUserMessageParam
 from ogx_api.openai_responses import (
     OpenAIResponseAnnotationCitation,
     OpenAIResponseInputToolFileSearch,
@@ -60,8 +60,8 @@ def _registry() -> CitationRegistry:
     return registry
 
 
-def _rewrite(chunks: list[str], files: dict[str, str] | None = None):
-    rewriter = CitationRewriter(files or {}, _registry())
+def _rewrite(chunks: list[str], files: dict[str, str] | None = None, registry: CitationRegistry | None = None):
+    rewriter = CitationRewriter(files or {}, registry or _registry())
     sent = ""
     for chunk in chunks:
         sent += rewriter.feed(chunk)[0]
@@ -224,6 +224,82 @@ def test_chunk_labels_and_web_numbers_never_meet():
     assert registry.add(PY, "P") == 4
 
 
+def _note_list(registry: CitationRegistry, output: str) -> None:
+    registry.note_tool_list(output, [TextContentItem(text=output)])
+
+
+def _earlier_sources() -> CitationRegistry:
+    """PY, DOCS and AMP as [1] to [3], listed by an earlier turn, not by a web call of this response."""
+    registry = CitationRegistry()
+    for url in (PY, DOCS, AMP):
+        registry.add(url, None, listed=False)
+    registry.mark_listed([OpenAIToolMessageParam(tool_call_id="c0", content=registry.source_list([1, 2, 3]))])
+    return registry
+
+
+@pytest.mark.parametrize(
+    "text,out",
+    [
+        ("Crystals form in joints [1].", "Crystals form in joints."),
+        ("It is common [1][2].", "It is common."),
+        ("It is common [1, 2].", "It is common."),
+        ("It is **common [2]**, and [1] painful.", "It is **common**, and painful."),
+        ("It is common ([1]). Next.", "It is common. Next."),
+        ("It is common [9].", "It is common."),  # an item past the last source
+        ("- a [1]\n- b [2]\n", "- a\n- b\n"),
+        ("Fact [3].", f"Fact {_link(AMP, 'example.com')}."),  # not one of the list's numbers
+        # Not citations: left as written.
+        ("x = [1] and a[2].", "x = [1] and a[2]."),
+        ("[1] wash\n[2] dry", "[1] wash\n[2] dry"),
+        ("Use `x [1]` here.", "Use `x [1]` here."),
+    ],
+)
+def test_a_tool_lists_numbers_cite_no_source_of_an_earlier_turn(text, out):
+    registry = _earlier_sources()
+    _note_list(registry, "### Query 1\n1. [Book] a\n2. b\n\n### Query 2\n1. c\n9. d\n")
+    for chunks in ([text], list(text)):
+        assert _rewrite(chunks, registry=registry)[0] == out
+
+
+def test_without_a_tool_list_earlier_sources_are_cited():
+    registry = _earlier_sources()
+    _note_list(registry, "The dose is 1.5 g.\nTotal: 3. Done.\n2.\n 4. indented\n2024. A year")
+    assert _rewrite(["Fact [1][2]."], registry=registry)[0] == (
+        f"Fact {_link(PY, 'python.org')} {_link(DOCS, 'docs.python.org')}."
+    )
+
+
+def test_a_web_call_of_this_response_makes_its_numbers_cite_again():
+    registry = _earlier_sources()
+    _note_list(registry, "1. a\n2. b\n10. c")
+    assert registry.add(PY, "P") == 1  # found again: its number is the search's
+    assert registry.add("https://new.example/", "N") == 11  # above the list's
+    text, annotations = _rewrite(["Fact [1] [2] [11]."], registry=registry)
+    assert text == f"Fact {_link(PY, 'python.org')} {_link('https://new.example/', 'new.example')}."
+    assert [a.url for a in annotations] == [PY, "https://new.example/"]
+
+
+@pytest.mark.parametrize("markers", ["[1][3]", "[3][1]", "[2][3][1]"])
+def test_a_tool_lists_number_after_a_model_written_link_is_left_out(markers):
+    registry = CitationRegistry()
+    _note_list(registry, "1. a\n2. b")
+    assert registry.add(PY, "P") == 3
+    text = f"See [Docs]({PY}) {markers}. Next."
+    for chunks in ([text], list(text)):
+        assert _rewrite(chunks, registry=registry)[0] == f"See Docs {_link(PY, 'python.org')}. Next."
+
+
+def test_text_after_a_model_written_link_that_is_no_citation_stays_in_any_chunking():
+    registry = CitationRegistry()
+    _note_list(registry, "1. a\n2. b")
+    registry.add(PY, "P")
+    text = f"See [t]({PY})[3][1]-fold and [t]({PY})[3][1]([1] x"
+    whole, _ = _rewrite([text], registry=registry)
+    assert "[1]-fold" in whole and "[1]([1] x" in whole
+    for cut in range(1, len(text)):
+        assert _rewrite([text[:cut], text[cut:]], registry=registry)[0] == whole
+
+
 @pytest.mark.parametrize(
     "url",
     [
@@ -339,9 +415,12 @@ def test_text_that_is_not_a_result_of_the_call_gets_no_number(text):
     assert _registry().number_titles(text, [1]) == text
 
 
+@pytest.mark.parametrize("tool_list", ["", "1. an item\n2. another"], ids=["web", "web_and_tool_list"])
 @pytest.mark.parametrize("seed", range(5))
-def test_any_chunking_gives_the_same_answer(seed):
+def test_any_chunking_gives_the_same_answer(seed, tool_list):
     rnd = random.Random(seed)
+    registry = _earlier_sources() if tool_list else _registry()
+    _note_list(registry, tool_list)
     pieces = ["[1]", "[2]", "[1, 2]", "[9]", "[1][2]", "<|file-abc|>", "(<|file-abc|>)", "[file-abc]", "(file-x)"]
     pieces += ["`", "```", "\n", " ", "  ", "x", "Fact", ".", "(", ")", "=", "[", "]", "<|fi", "le-", "1", "&"]
     pieces += [",", ";", "[1, 2]", "[3, 1]", "\t"]
@@ -353,7 +432,7 @@ def test_any_chunking_gives_the_same_answer(seed):
         text = "".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 30)))
         cuts = sorted(rnd.sample(range(1, len(text)), min(len(text) - 1, rnd.randint(0, 8)))) if len(text) > 1 else []
         chunks = [text[a:b] for a, b in zip([0, *cuts], [*cuts, len(text)], strict=True)]
-        rewriter = CitationRewriter(files, _registry())
+        rewriter = CitationRewriter(files, registry)
         sent = ""
         for chunk in chunks:
             step, first = rewriter.feed(chunk)
@@ -361,7 +440,7 @@ def test_any_chunking_gives_the_same_answer(seed):
             for a in rewriter.annotations[first:]:
                 assert (a.end_index if isinstance(a, OpenAIResponseAnnotationCitation) else a.index) <= len(sent)
         sent += rewriter.finish()[0]
-        assert (sent, rewriter.annotations) == _rewrite([text], files)
+        assert (sent, rewriter.annotations) == _rewrite([text], files, registry)
 
 
 async def _answer(text: str):

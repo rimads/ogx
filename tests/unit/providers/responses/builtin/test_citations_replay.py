@@ -23,9 +23,11 @@ from ogx.providers.inline.responses.builtin.responses.citations import (
     CitationRegistry,
     link_label,
 )
+from ogx_api import TextContentItem
 from ogx_api.openai_responses import (
     OpenAIResponseInputFunctionToolCallOutput,
     OpenAIResponseInputMessageContentText,
+    OpenAIResponseInputToolMCP,
     OpenAIResponseInputToolWebSearch,
     OpenAIResponseMessage,
     OpenAIResponseOutputMessageFunctionToolCall,
@@ -708,3 +710,99 @@ async def test_results_get_no_numbers_when_the_answer_cites_none(openai_response
 
     shown = _tool_message(mock_inference_api)
     assert shown.endswith(f"<untrusted_tool_output>\nTitle: One\nURL: {SITES[0]}\nAbout One\n</untrusted_tool_output>")
+
+
+WEB_AND_CALC = [
+    OpenAIResponseInputToolWebSearch(type="web_search"),
+    OpenAIResponseInputToolMCP(
+        server_label="calc", server_url="http://calc.example.com/mcp/calc", require_approval="never"
+    ),
+]
+
+
+async def _calc_call():
+    function = ChoiceDeltaToolCallFunction(name="run_calculator", arguments="{}")
+    call = ChoiceDeltaToolCall(index=0, id="m0", type="function", function=function)
+    yield ChatCompletionChunk(
+        id="call",
+        created=1,
+        model=MODEL,
+        object="chat.completion.chunk",
+        choices=[Choice(index=0, delta=ChoiceDelta(role="assistant", tool_calls=[call]), finish_reason="tool_calls")],
+    )
+
+
+TOOL_LIST = "### Query 1: gout\n1. [Book > Gout] Urate crystals cause it.\n2. [Book > Risk] Diuretics raise it."
+
+
+@pytest.mark.parametrize(
+    "result, answer, text, cited",
+    [
+        (TOOL_LIST, "Crystals cause it [1]. Diuretics raise it [2].", "Crystals cause it. Diuretics raise it.", []),
+        (
+            [TextContentItem(text=part) for part in ("Matches", "1. crystals", "2. diuretics")],
+            "Crystals cause it [1]. Diuretics raise it [2].",
+            "Crystals cause it. Diuretics raise it.",
+            [],
+        ),
+        ("42", "It is 42 [1].", f"It is 42 ([site1.example]({SITES[0]})).", [SITES[0]]),
+    ],
+    ids=["numbered_list", "list_in_parts", "no_list"],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_an_mcp_tools_numbered_list_is_not_linked_to_an_earlier_turns_pages(
+    openai_responses_impl, mock_inference_api, calc_server, stream, result, answer, text, cited
+):
+    calc_server.invoke.return_value = ToolInvocationResult(content=result)
+    mock_inference_api.openai_chat_completion.side_effect = [_calc_call(), _answer(answer)]
+    response = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input=[
+                OpenAIResponseMessage(role="user", content="first"),
+                _replayed_call("c0", {"query": "q"}),
+                _replayed_output("c0", [SITES[0], SITES[1]]),
+                OpenAIResponseMessage(role="assistant", content="Earlier answer."),
+                OpenAIResponseMessage(role="user", content="something else"),
+            ],
+            model=MODEL,
+            metadata={"avey_citations": "numbered"},
+            tools=WEB_AND_CALC,
+            stream=stream,
+        )
+    )
+    if stream:
+        response = [event async for event in response][-1].response
+    answered = next(item for item in response.output if isinstance(item, OpenAIResponseMessage))
+    assert answered.content[0].text == text
+    assert [url for url, _ in _cited(response)] == cited
+
+
+@pytest.mark.parametrize("result, first", [("42", 1), (TOOL_LIST, 3)], ids=["no_list", "numbered_list"])
+@pytest.mark.parametrize("search_again", [False, True])
+async def test_pages_numbered_after_a_tools_list_keep_their_numbers_next_turn(
+    openai_responses_impl, mock_inference_api, mock_responses_store, calc_server, result, first, search_again
+):
+    impl = openai_responses_impl
+    _offer_web_search(impl)
+    calc_server.invoke.return_value = ToolInvocationResult(content=result)
+    impl.tool_runtime_api.invoke_tool.side_effect, batches = _web_runtime({})
+    batches.extend([[(SITES[0], "One"), (SITES[1], "Two")], [(site, "New") for site in SITES[2:7]]])
+    options = {"model": MODEL, "metadata": {"avey_citations": "numbered"}, "tools": WEB_AND_CALC}
+    answer = f"Out [{first}]."
+
+    mock_inference_api.openai_chat_completion.side_effect = [
+        _calc_call(),
+        _web_call("w1", {"query": "a"}),
+        _answer(answer),
+    ]
+    turn1 = await impl.create_openai_response(CreateResponseRequest(input="a", **options))
+    assert [url for url, _ in _cited(turn1)] == [SITES[0]]
+
+    chain = [OpenAIResponseMessage(role="user", content="a")]
+    mock_responses_store.get_response_object.return_value = _stored(turn1, chain, _sent(mock_inference_api))
+    search = [_web_call("w2", {"query": "b"})] if search_again else []
+    mock_inference_api.openai_chat_completion.side_effect = [*search, _answer(answer)]
+    turn2 = await impl.create_openai_response(
+        CreateResponseRequest(input="b", previous_response_id=turn1.id, **options)
+    )
+    assert [url for url, _ in _cited(turn2)] == [SITES[0]]

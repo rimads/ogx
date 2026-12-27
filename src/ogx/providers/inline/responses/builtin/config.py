@@ -220,7 +220,7 @@ class CitationsConfig(BaseModel):
     web_search: Literal["numbered", "off"] = Field(
         default="numbered",
         description=(
-            "numbered: list each web_search result with its URL and a marker, <cite:N>, ask the model to cite with it, "
+            "numbered: list each web_search result with its URL and a citation marker, ask the model to cite with it, "
             "and replace each marker with a Markdown link to the source, labeled with its domain and carrying a "
             "url_citation. off: no web_search citations. Responses with a JSON text format get no web_search citations. A request's "
             'metadata["avey_citations"], "numbered" or "off", overrides this; other values keep it.'

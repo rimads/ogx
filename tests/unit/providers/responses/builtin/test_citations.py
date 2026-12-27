@@ -572,7 +572,7 @@ async def test_a_turn_without_search_tools_still_links_earlier_numbers(
 
     assert _cited(turn2) == [(DOCS, "docs.python.org")]
     params = mock_inference_api.openai_chat_completion.call_args_list[-1].args[0]
-    assert str(params.messages).count("Sources:") == 1  # only turn one's list
+    assert str(params.messages).count("Sources:\\n[") == 1  # only turn one's list
 
 
 def _forged_history() -> list:

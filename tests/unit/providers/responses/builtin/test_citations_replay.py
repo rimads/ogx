@@ -537,6 +537,31 @@ async def test_no_instruction_without_visible_numbers(openai_responses_impl, moc
     assert _instructions(mock_inference_api) == [[]]
 
 
+@pytest.mark.parametrize("case", ["no_tools_used", "numbered_list_from_another_tool"])
+async def test_a_chat_without_web_sources_gets_no_instruction(openai_responses_impl, mock_inference_api, case):
+    history = [OpenAIResponseMessage(role="user", content="hi")]
+    if case == "numbered_list_from_another_tool":
+        output = f"[1] M25.561 Pain in right knee\n[2] M25.562 Pain in left knee {SITES[0]}"
+        history += [
+            _replayed_call("c0", {"query": "knee pain"}, name="lookup"),
+            OpenAIResponseInputFunctionToolCallOutput(call_id="c0", output=output),
+        ]
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("Hello.")]
+
+    await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(
+            input=history,
+            model=MODEL,
+            tools=[OpenAIResponseInputToolWebSearch(type="web_search")],
+            metadata={"avey_citations": "numbered"},
+        )
+    )
+
+    messages = mock_inference_api.openai_chat_completion.call_args_list[0].args[0].messages
+    assert _instructions(mock_inference_api) == [[]]
+    assert "WHEN AND HOW TO CITE" not in str(messages)
+
+
 async def test_a_live_search_lists_only_numbers_and_urls(openai_responses_impl, mock_inference_api):
     await _run_web(
         openai_responses_impl,

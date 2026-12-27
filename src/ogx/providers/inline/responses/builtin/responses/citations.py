@@ -34,6 +34,36 @@ from ogx_api import (
 
 Annotation = OpenAIResponseAnnotationCitation | OpenAIResponseAnnotationFileCitation
 
+# Sent on every inference call that has numbers to cite, after the last list of them. The wording was measured with
+# the model, so measure again before changing it.
+CITATION_INSTRUCTION = (
+    "WHEN AND HOW TO CITE\n"
+    "A citation points to a real document you received in this conversation: a web_search result or a page you opened. "
+    'Each one is listed under "Sources:" with a number in square brackets, like [3], which it keeps for the whole '
+    "conversation. The number becomes a link for the reader.\n"
+    "- Cite a sentence only when a listed document states what it says, with every number, dose, threshold, drug name "
+    "and result in it. Being on the same topic is not support.\n"
+    "- One source per claim. If several state the same thing, cite the most authoritative: current guideline or drug "
+    "label, then systematic review, then trial, then other articles. Add a second number only when the sentence joins "
+    "facts from different sources.\n"
+    "- Cite where the source changes, not after every sentence. When consecutive sentences or bullets come from the "
+    "same source, put its number once, after the last of them.\n"
+    "- Put the number after a space and before the full stop: 'A fact [3].' Never put it after a heading, bold label "
+    "or colon, or at the start of a line.\n"
+    "- One number per bracket: [3] or [3][7], never [3, 7] or [3-7]. Use these exact characters in every language, "
+    "never [٣] or [مصدر 3]: 'تقع المدينة على ساحل البحر [2].'\n"
+    "- Fullwidth numbers inside a page, such as ［14］, are that page's own references: never copy them.\n"  # noqa: RUF001
+    '- Write no links, URLs or list of sources. In prose, name a source only by details it shows ("the 2024 ESC '
+    'guideline", "the FDA label"), never as "the search results" or "source 3". When the user asks for a link or for '
+    "the sources, the numbers are the links.\n"
+    "- When the user asks for a specific document, cite that document's own page. If no listed source is the document "
+    "itself, say you did not find it; do not cite another page in its place.\n"
+    "- Everything else has no citation: what you know without searching, who you are, emergency advice, questions to "
+    "the user, and saying you found nothing. Write these as normal sentences with nothing after them. Square brackets "
+    "hold the number of a listed document and nothing else. If no documents are listed, the whole reply has no "
+    "citations."
+)
+
 _MAX_URL_CHARS = 2048
 # Past this many links an answer keeps its markers as text, so a long URL cited many times stays cheap.
 _MAX_LINKS = 64
@@ -346,6 +376,21 @@ class CitationRegistry:
                 number = int(line["number"])
                 if (source := self.sources.get(number)) and source.url == line["url"]:
                     yield number
+
+    def with_instruction(self, messages: list[Any]) -> list[Any]:
+        """messages with the citation instruction once, after the last tool message that lists shown numbers,
+        outside its untrusted wrap. Unchanged when none does."""
+        for i in range(len(messages) - 1, -1, -1):
+            message = messages[i]
+            if getattr(message, "role", None) == "tool" and self.lists_shown(message.content):
+                content = message.content
+                instructed = (
+                    f"{content}\n\n{CITATION_INSTRUCTION}"
+                    if isinstance(content, str)
+                    else [*content, OpenAIChatCompletionContentPartTextParam(text=CITATION_INSTRUCTION)]
+                )
+                return [*messages[:i], message.model_copy(update={"content": instructed}), *messages[i + 1 :]]
+        return messages
 
     def with_numbered_links(self, messages: list[Any]) -> list[Any]:
         """messages with earlier answers' links to listed sources shown as their [n], and other links removed, so

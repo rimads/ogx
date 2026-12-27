@@ -96,7 +96,6 @@ from ogx_api.inference import OpenAIChatCompletionRequestWithExtraBody, ServiceT
 
 from .citations import CitationRegistry
 from .memory import resolve_memory_context, resolve_memory_owner_id, write_conversation_memory
-from .reply_rules import reply_rules_apply
 from .streaming import StreamingResponseOrchestrator, without_tool_limits
 from .tool_executor import ToolExecutor, show_replayed_web_calls
 from .types import ChatCompletionContext, ResolvedApproval, ToolContext, resolve_approval_responses
@@ -153,7 +152,6 @@ class OpenAIResponsesImpl:
         trusted_mcp_url_prefixes: list[str] | None = None,
         soft_fail_mcp_labels: list[str] | None = None,
         soft_fail_mcp_list_timeout_seconds: float = 5.0,
-        reply_rules_products: list[str] | None = None,
     ):
         self.inference_api = inference_api
         self.tool_groups_api = tool_groups_api
@@ -173,7 +171,6 @@ class OpenAIResponsesImpl:
         )
         self.soft_fail_mcp_labels = soft_fail_mcp_labels or []
         self.soft_fail_mcp_list_timeout_seconds = soft_fail_mcp_list_timeout_seconds
-        self.reply_rules_products = frozenset(reply_rules_products or [])
         self.prompts_api = prompts_api
         self.files_api = files_api
         self.connectors_api = connectors_api
@@ -1478,7 +1475,6 @@ class OpenAIResponsesImpl:
                 max_tool_calls=request.max_tool_calls,
                 soft_fail_mcp_labels=self.soft_fail_mcp_labels,
                 soft_fail_mcp_list_timeout_seconds=self.soft_fail_mcp_list_timeout_seconds,
-                reply_rules=reply_rules_apply(self.reply_rules_products),
                 reasoning=request.reasoning,
                 max_output_tokens=request.max_output_tokens,
                 service_tier=request.service_tier,

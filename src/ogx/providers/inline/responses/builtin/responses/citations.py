@@ -6,11 +6,11 @@
 
 """Citations in Responses answers.
 
-web_search results and the pages the model reads are numbered across the conversation. The model sees each number in
-the result's title line, `Title: [N] title`, and in a list of `[N] url` lines after the results.
-The model cites `[N]`, and CitationRewriter replaces each cited number with ` ([domain](url))` and a url_citation
-spanning that link. file_search keeps its `<|file-id|>` markers, which the same pass removes and turns into
-file_citations.
+web_search results and the pages the model reads are numbered across the conversation. The model sees each number as
+a marker, `<cite:N>`, in the result's title line and in a list of `<cite:N> url` lines after the results. It cites by
+writing the marker, and CitationRewriter replaces each one with ` ([domain](url))` and a url_citation spanning that
+link. Nothing else in an answer looks like a marker, so no text around it, in any language, decides what it means.
+file_search keeps its `<|file-id|>` markers, which the same pass removes and turns into file_citations.
 """
 
 import ipaddress
@@ -27,9 +27,7 @@ from ogx_api import (
     OpenAIResponseAnnotationFileCitation,
     OpenAIResponseInputFunctionToolCallOutput,
     OpenAIResponseMessage,
-    OpenAIResponseOutputMessageFileSearchToolCall,
     OpenAIResponseOutputMessageFunctionToolCall,
-    OpenAIResponseOutputMessageMCPCall,
     OpenAIResponseOutputMessageWebSearchToolCall,
     WebSearchActionSearch,
 )
@@ -41,33 +39,32 @@ Annotation = OpenAIResponseAnnotationCitation | OpenAIResponseAnnotationFileCita
 CITATION_INSTRUCTION = (
     "WHEN AND HOW TO CITE\n"
     "A citation points to a real document you received in this conversation: a web_search result or a page you opened. "
-    'Each one is listed under "Sources:" with a number in square brackets, like [3], which it keeps for the whole '
-    "conversation. The number becomes a link for the reader.\n"
+    "Each one is listed with its marker, like <cite:3>, which it keeps for the whole conversation. To cite it, write "
+    "its marker. The marker becomes a link for the reader.\n"
     "- Cite a sentence only when a listed document states what it says, with every number, dose, threshold, drug name "
     "and result in it. Being on the same topic is not support.\n"
     "- One source per claim. If several state the same thing, cite the most authoritative: current guideline or drug "
-    "label, then systematic review, then trial, then other articles. Add a second number only when the sentence joins "
+    "label, then systematic review, then trial, then other articles. Add a second marker only when the sentence joins "
     "facts from different sources.\n"
     "- Cite where the source changes, not after every sentence. When consecutive sentences or bullets come from the "
-    "same source, put its number once, after the last of them.\n"
-    "- Put the number after a space and before the full stop: 'A fact [3].' Never put it after a heading, bold label "
+    "same source, put its marker once, after the last of them.\n"
+    "- Put the marker after a space and before the full stop: 'A fact <cite:3>.' Never put it after a heading, bold label "
     "or colon, or at the start of a line.\n"
-    "- One number per bracket: [3] or [3][7], never [3, 7] or [3-7]. Use these exact characters in every language, "
-    "never [٣] or [مصدر 3]: 'تقع المدينة على ساحل البحر [2].'\n"
-    "- Fullwidth numbers inside a page, such as ［14］, are that page's own references: never copy them.\n"  # noqa: RUF001
+    "- One number per marker: <cite:3> or <cite:3><cite:7>, never <cite:3,7>. Use these exact characters in every "
+    "language: '\u062a\u0642\u0639 \u0627\u0644\u0645\u062f\u064a\u0646\u0629 \u0639\u0644\u0649 \u0633\u0627\u062d\u0644 \u0627\u0644\u0628\u062d\u0631 <cite:2>.' Never write a source's number any other way, such as [2] or (2).\n"
+    "- Numbers inside a page, such as [14], are that page's own references: never copy them.\n"
     '- Write no links, URLs or list of sources. In prose, name a source only by details it shows ("the 2024 ESC '
     'guideline", "the FDA label"), never as "the search results" or "source 3". When the user asks for a link or for '
-    "the sources, the numbers are the links.\n"
+    "the sources, the markers are the links.\n"
     "- When the user asks for a specific document, cite that document's own page. If no listed source is the document "
     "itself, say you did not find it; do not cite another page in its place.\n"
     "- Everything else has no citation: what you know without searching, who you are, emergency advice, questions to "
-    "the user, and saying you found nothing. Write these as normal sentences with nothing after them. Square brackets "
-    "hold the number of a listed document and nothing else. If no documents are listed, the whole reply has no "
-    "citations."
+    "the user, and saying you found nothing. Write these as normal sentences with nothing after them. If no "
+    "documents are listed, the whole reply has no citations."
 )
 
 _MAX_URL_CHARS = 2048
-# Past this many links an answer keeps its markers as text, so a long URL cited many times stays cheap.
+# Past this many links an answer gets no more of them, so a long URL cited many times stays cheap.
 _MAX_LINKS = 64
 _MAX_TITLE_CHARS = 200
 # Percent-encoded in an inserted link destination, so it cannot end early, escape a character, split a table cell,
@@ -100,26 +97,29 @@ _INTERNAL_SUFFIXES = (
 _EMBEDS_IPV4 = tuple(
     ipaddress.IPv6Network(network) for network in ("::/96", "::ffff:0:0/96", "::ffff:0:0:0/96", "64:ff9b::/96")
 )
-_NUMBER = r"[1-9][0-9]{0,3}"
+# How a source is named to the model, and what it writes to cite one. Every number in a marker cites, in any script's
+# digits and however they are separated, and a marker is never shown, even when it names no source.
+_MARKER_START = "<cite:"
+_ANY_MARKER = r"<(?i:cite):[^<>()\[\]`\n]{0,40}>"
+_MARKER = rf"(?P<marker>{_ANY_MARKER})"
+# A tail that may still become a marker, and one whose closing parenthesis is not here yet.
+_MARKER_CUT = r"<(?i:cite):[^<>()\[\]`\n]{0,40}"
+_MARKER_HOLD = rf" ?\(?(?:{_ANY_MARKER}|{_MARKER_CUT}|<(?i:c(?:i(?:t(?:e)?)?)?)?)\Z"
 # The URL is the line's last word. Only a whitespace character ends the part before it, so a long line without
 # one is scanned once, not once per position as a lazy ".*?" would.
-_LISTED_LINE = re.compile(r"^\[(?P<number>[1-9][0-9]{0,3})\] (?:[^\n]*[^\S\n])?(?P<url>\S+)$", re.MULTILINE)
-_NUMBERS = rf"{_NUMBER}(?:, ?{_NUMBER}){{0,5}}"
+_LISTED_LINE = re.compile(rf"^{_MARKER_START}(?P<number>\d{{1,4}})> (?:[^\n]*[^\S\n])?(?P<url>\S+)$", re.MULTILINE)
 _FILE_ID = r"file-[A-Za-z0-9_-]{1,64}"
 # A file marker <|id|>, [id] or (id), with the space before it and any parentheses around it. It counts in code too.
 _FILE = (
     rf" ?(?P<paren>\()?(?:<\|(?P<pipe>{_FILE_ID})\|>|\[(?P<bracket>{_FILE_ID})\]|\((?P<round>{_FILE_ID})\))(?(paren)\))"
 )
-# Outside code: a backtick run that opens code, a web marker [N] or [N, M], or a file marker. Whether a web marker
-# cites is decided by CitationRewriter._cites.
-_TOKEN = re.compile(rf"(?P<ticks>(?<!`)`+)|\[(?P<numbers>{_NUMBERS})\]|{_FILE}")
+# Outside code: a backtick run that opens code, or a file marker.
+_TOKEN = re.compile(rf"(?P<ticks>(?<!`)`+)|{_FILE}")
 _FILE_PREFIX = r"(?:f(?:i(?:l(?:e(?:-[A-Za-z0-9_-]{0,64})?)?)?)?)?"
-# A tail that more text could still turn into a token, or a [N] whose next two characters are not all here yet.
-# It is held back until that is settled.
+# A tail that more text could still turn into a token. It is held back until that is settled.
 _HOLD = re.compile(
     r"(?<!`)`{1,2}\Z"
     rf"| ?(?:\(?(?:<(?:\|{_FILE_PREFIX}(?:\|>?)?)?|\[{_FILE_PREFIX}\]?|\({_FILE_PREFIX}\)?))?\Z"
-    rf"| ?\(?\[(?:{_NUMBER}(?:, ?(?:{_NUMBER})?){{0,5}}(?:\](?s:.)?)?)?\Z"
 )
 # Links the model writes itself, checked when web citations are on: [text](url) or ![alt](url), alone or in
 # parentheses, an autolink <url>, or a bare URL. Each part has a fixed bound and repeats possessively, so a run of
@@ -137,30 +137,21 @@ _BARE_URL_START = rf"{_URL_CHAR}{{0,2048}}+(?:\({_URL_CHAR}{{0,256}}+\)?)?"
 # Any scheme or none ("//host"), so a javascript:, data: or mailto: autolink is removed like an unlisted page.
 _AUTOLINK = rf"(?:[A-Za-z][A-Za-z0-9+.-]{{1,31}}:|//){_URL_REST}"
 _MODEL_LINK = (
-    rf"(?P<space> )?(?P<lparen>\()?(?:(?P<bang>!)?\[(?P<link_text>{_LINK_TEXT}|\[{_NUMBER}\])\]\((?P<dest>{_DEST})\)"
-    rf"|<(?P<auto>{_AUTOLINK})>|(?P<bare>{_BARE_URL}))(?(lparen)\))"
+    rf"(?P<space> )?(?P<lparen>\()?(?:(?P<bang>!)?\[(?P<link_text>{_LINK_TEXT}|\[[0-9]{{1,4}}\])\]\((?P<dest>{_DEST})\)"
+    rf"|<(?!(?i:cite):)(?P<auto>{_AUTOLINK})>|(?P<bare>{_BARE_URL}))(?(lparen)\))"
 )
-# Markers right after a link, past emphasis closers, may cite its source again; that source then gets one link.
-# One that opens a link, as in "[2](url)", is not one of them.
-_CITED_AFTER = rf"(?P<after>(?P<closers>[*_]{{0,3}}+)[ \t]{{0,4}}+(?P<cited>(?:\[{_NUMBERS}\](?!\()){{1,6}}+))?"
-_TOKEN_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_FILE}|{_MODEL_LINK}{_CITED_AFTER}|\[(?P<numbers>{_NUMBERS})\]")
-# What may follow a whole link while its markers are still coming, with the two characters after the last one.
-_CITED_AFTER_START = (
-    rf"\)?[*_]{{0,3}}+[ \t]{{0,4}}+(?:\[{_NUMBERS}\](?!\()){{0,6}}+"
-    rf"(?:\[(?:{_NUMBER}(?:, ?(?:{_NUMBER})?){{0,5}})?|(?<=\])(?s:.)?)?"
-)
+_TOKEN_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_MARKER}|{_FILE}|{_MODEL_LINK}")
 _HOLD_LINKS = re.compile(
-    rf"{_HOLD.pattern}"
-    rf"| ?\(?!?(?:\[(?:{_LINK_TEXT}|\[(?:{_NUMBER}\]?)?)(?:\](?:\({_DEST_START}(?:\){_CITED_AFTER_START})?)?)?)?\Z"
-    rf"| ?\(?(?i:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/{_BARE_URL_START}{_CITED_AFTER_START})?)?)?)?)?)?)?)\Z"
-    rf"| ?\(?<(?:[A-Za-z][A-Za-z0-9+.-]{{0,31}}(?::{_BARE_URL_START}(?:>{_CITED_AFTER_START})?)?"
-    rf"|/(?:/{_BARE_URL_START}(?:>{_CITED_AFTER_START})?)?)?\Z"
+    rf"{_MARKER_HOLD}|{_HOLD.pattern}"
+    rf"| ?\(?!?(?:\[(?:{_LINK_TEXT}|\[(?:[0-9]{{1,4}}\]?)?)(?:\](?:\({_DEST_START}\)?)?)?)?\Z"
+    rf"| ?\(?(?i:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/{_BARE_URL_START}\)?)?)?)?)?)?)?)?)\Z"
+    rf"| ?\(?<(?:[A-Za-z][A-Za-z0-9+.-]{{0,31}}(?::{_BARE_URL_START}>?)?|/(?:/{_BARE_URL_START}>?)?)?\Z"
 )
-_MARKERS = re.compile(rf"\[(?P<numbers>{_NUMBERS})\]")
 _BARE_URLS = re.compile(_BARE_URL)
 _HISTORY_LINKS = re.compile(rf"(?P<ticks>(?<!`)`+)|{_MODEL_LINK}")
 # Link text that is only a number, likely a copied marker; the citation shows its source instead.
 _NUMBER_TEXT = re.compile(r"\[?[0-9]{1,4}\]?")
+_MARKERS = re.compile(rf" ?{_ANY_MARKER}")
 # Trailing characters a bare URL leaves to the sentence, as GitHub's autolinks do.
 _URL_TRAILING = ".,:;!?*_~'\""
 # How many of them are tried as the URL's own end, so a long run of them stays cheap.
@@ -171,19 +162,14 @@ _MAX_GIVEN_URLS = 512
 _LIST_MARKER = re.compile(r"[-+*]|[0-9]{1,3}[.)]")
 _PLAIN_DOMAIN = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+")
 
-# What a web marker may not follow, and may not follow across whitespace (a value, as in "x = [1]"). A list
-# [N, M] must also come right after a word and a space, and end its clause, so "[1, 2] as" is text.
-_NOT_BEFORE = frozenset("[,=(")
-_NOT_AFTER_VALUE = frozenset("=:")
-# Punctuation, in any script, that may follow a citation; the rest would make it a link, a word, a path or a label.
-_NOT_AFTER = frozenset("-'/(]:")
-_MARKDOWN_AFTER = frozenset("*_~<")
 # Inside code opened by a run of 1, 2 or 3+ backticks: what ends it, or a file marker.
 _CODE = {
     1: re.compile(rf"(?:(?<!`)`(?!`)|\n)|{_FILE}"),
     2: re.compile(rf"(?:(?<!`)``(?!`)|\n)|{_FILE}"),
     3: re.compile(rf"(?<!`)`{{3,}}|{_FILE}"),
 }
+# The same with web citations on: a web marker is a token in code too.
+_CODE_MARKERS = {run: re.compile(rf"{_MARKER}|{pattern.pattern}") for run, pattern in _CODE.items()}
 
 
 def valid_url(url: object) -> str | None:
@@ -301,31 +287,16 @@ class WebSource:
 class CitationRegistry:
     """The web sources of one conversation, under the numbers the model sees.
 
-    file_search labels its chunks [1], [2], ... in each search until the conversation has a web number. From then
-    on its labels start above every number shown so far, and new web numbers always do, so no number names two
-    things. Only numbers listed to the model in this request are cited; the rest only keep the count.
-
-    An MCP tool may answer with a list of its own, "1. ...", and the model may cite an item as [1]. From then on
-    those numbers cite only sources a web call of this response listed, and new web numbers start above them.
+    Only numbers listed to the model in this request are cited; the rest only keep the count.
     """
 
     def __init__(self) -> None:
         self.numbers: dict[str, int] = {}
         self.sources: dict[int, WebSource] = {}
-        self.shown = 0
         self.listed: set[int] = set()
-        # The numbers web calls of this response listed, and those of the lists its MCP tools returned.
-        self._live: set[int] = set()
-        self._tool_items: set[int] = set()
         # The numbers each URL names once normalised, and the normalised URLs the user or operator wrote.
         self._named: dict[str, list[int]] = {}
         self._given: set[str] = set()
-
-    def label_chunks(self, count: int) -> int:
-        """The first of the labels for one search's count chunks."""
-        first = self.shown + 1 if self.numbers else 1
-        self.shown = max(self.shown, first + count - 1)
-        return first
 
     def add(self, url: object, title: object, listed: bool = True) -> int | None:
         """The number of url, which a search of this request lists to the model unless listed is False."""
@@ -333,26 +304,14 @@ class CitationRegistry:
             return None
         number = self.numbers.get(checked)
         if number is None:
-            number = self.numbers[checked] = self.shown = self.shown + 1
+            number = self.numbers[checked] = len(self.numbers) + 1
             self._named.setdefault(_match_key(checked), []).append(number)
         if listed:
             self.listed.add(number)
-            self._live.add(number)
         if number in self.sources and self.sources[number].title != self.sources[number].label:
             return number  # the first real title stays; a domain fallback gives way to one
         self.sources[number] = WebSource.of(checked, title)
         return number
-
-    def note_tool_list(self, output: str | None, content: object = None) -> None:
-        """Keep new web numbers above those of a list an MCP tool returned. output is what its call item stores, so
-        the next turn counts the same; content, given for a call of this response, is the result the model reads."""
-        self.shown = max(self.shown, *_list_items(output or ""), 0)
-        for text in _texts(content):
-            self._tool_items.update(_list_items(text))
-
-    def names_tool_item(self, number: int) -> bool:
-        """Whether number may be an MCP tool's list item: no web call of this response listed it."""
-        return number in self._tool_items and number not in self._live
 
     def add_page(self, url: object, title: object, asked: object = None) -> int | None:
         """The number of a page that was read, listed like a search result. The URL the model asked for, which
@@ -381,8 +340,29 @@ class CitationRegistry:
             return _match_key(match["dest"] or match["auto"] or "") in self._given
         return any(key in self._given for _, key in _bare_keys(match["bare"]))
 
+    def with_markers(self, messages: list[Any]) -> list[Any]:
+        """messages with the source lists of tool messages stored before markers, "[n] url", in today's form. Each
+        source is found by its URL, since it may have had another number then."""
+
+        def title(head: re.Match[str]) -> str:
+            number = self.numbers.get(head["url"])
+            return f"Title: {marker(number)} " if number else head[0]
+
+        def line(found: re.Match[str]) -> str:
+            number = self.numbers.get(found["url"])
+            return f"{marker(number)} {found['url']}" if number else found[0]
+
+        return [
+            message.model_copy(
+                update={"content": map_text(message.content, lambda t: _OLD_LINE.sub(line, _OLD_TITLE.sub(title, t)))}
+            )
+            if getattr(message, "role", None) == "tool"
+            else message
+            for message in messages
+        ]
+
     def mark_listed(self, messages: Iterable[object]) -> None:
-        """Mark the numbers that the messages sent to the model list as "[N] title url"."""
+        """Mark the numbers that the messages sent to the model list as "<cite:N> title url"."""
         for message in messages:
             self.listed.update(self._numbers_listed(getattr(message, "content", None)))
 
@@ -413,7 +393,7 @@ class CitationRegistry:
         return messages
 
     def with_numbered_links(self, messages: list[Any]) -> list[Any]:
-        """messages with earlier answers' links to listed sources shown as their [n], and other links removed, so
+        """messages with earlier answers' links to listed sources shown as their markers, and other links removed, so
         the model cites by number instead of copying a link."""
         return [
             message.model_copy(update={"content": map_text(message.content, self._numbered_links)})
@@ -446,26 +426,26 @@ class CitationRegistry:
             else:
                 out.extend(filter(None, [match["space"], link_text if _shows_text(link_text, source) else ""]))
                 if number_end == len(out) - 1 and not out[-1].strip(" \t"):
-                    out.pop()  # adjacent citations read as [1][2]
+                    out.pop()  # adjacent citations read as <cite:1><cite:2>
                 elif number_end != len(out) and out and not out[-1][-1].isspace():
                     out.append(" ")
-                out.append(f"[{self.numbers[source.url]}]")
+                out.append(marker(self.numbers[source.url]))
                 number_end = len(out)
             out.extend(filter(None, [trailing]))
         out.append(text[i:])
         return "".join(out)
 
     def number_replayed(self, text: str) -> str:
-        """text with each "- <url>" line of a numbered source as "[n] <url>"."""
+        """text with each "- <url>" line of a numbered source led by its marker."""
 
         def numbered(line: re.Match[str]) -> str:
             number = self.numbers.get(line["url"])
-            return f"[{number}] {line['url']}" if number else line[0]
+            return f"{marker(number)} {line['url']}" if number else line[0]
 
         return _REPLAYED_URL_LINE.sub(numbered, text)
 
     def cited(self, number: int) -> WebSource | None:
-        return self.sources.get(number) if number in self.listed and not self.names_tool_item(number) else None
+        return self.sources.get(number) if number in self.listed else None
 
     def cited_url(self, url: str) -> WebSource | None:
         """The listed source url names: as the tool returned it, as the target of a link that cites it, or as
@@ -486,8 +466,7 @@ class CitationRegistry:
 
     def replay(self, items: Iterable[object], stored: bool) -> None:
         """Number the sources and read pages of earlier web_search_call items, and of web calls a client replays as
-        function_call items with their outputs, and the chunks of earlier file_search_call items (one result per
-        chunk). Only stored items, the server's own output, give titles, from their url_citations; a client can
+        function_call items with their outputs. Only stored items, the server's own output, give titles, from their url_citations; a client can
         send any title."""
         items = list(items)
         titles = _url_citation_titles(items) if stored else {}
@@ -498,10 +477,6 @@ class CitationRegistry:
             if isinstance(item, OpenAIResponseOutputMessageFunctionToolCall) and item.name in REPLAYED_WEB_CALLS:
                 for url in replayed_urls(outputs.get(item.call_id)):
                     self.add(url, None, listed=False)
-            elif isinstance(item, OpenAIResponseOutputMessageMCPCall):
-                self.note_tool_list(item.output)
-            elif isinstance(item, OpenAIResponseOutputMessageFileSearchToolCall):
-                self.label_chunks(len(item.results or []))
             elif isinstance(item, OpenAIResponseOutputMessageWebSearchToolCall):
                 if isinstance(item.action, WebSearchActionSearch):
                     for source in item.action.sources or []:
@@ -511,17 +486,17 @@ class CitationRegistry:
                     self.add(item.action.url, titles.get(item.action.url), listed=False)
 
     def number_titles(self, text: str, numbers: Collection[int]) -> str:
-        """text with "[n] " before the title of each result whose URL has one of numbers."""
+        """text with its marker before the title of each result whose URL has one of numbers."""
 
         def numbered(head: re.Match[str]) -> str:
             number = self.numbers.get(head["url"])
-            return f"{head[0]}[{number}] " if number in numbers else head[0]
+            return f"{head[0]}{marker(number)} " if number and number in numbers else head[0]
 
         return _RESULT_TITLE.sub(numbered, text)
 
     def source_list(self, numbers: Iterable[int]) -> str:
         # Titles are in the results already; the list only pairs each number with its URL.
-        return "Sources:\n" + "\n".join(f"[{n}] {self.sources[n].url}" for n in numbers)
+        return "Sources:\n" + "\n".join(f"{marker(n)} {self.sources[n].url}" for n in numbers)
 
 
 # The function names a client replays earlier web calls under, and the line each page of a result is kept as.
@@ -532,17 +507,23 @@ _REPLAYED_URL_LINE = re.compile(r"^- (?P<url>\S+)$", re.MULTILINE)
 _RESULT_TITLE = re.compile(r"(?:\A|(?<=\n\n))Title: (?=[^\n]*\nURL: (?P<url>\S++)$)", re.MULTILINE)
 
 
-_PAGE_MARKER = re.compile(rf"\[(?P<numbers>{_NUMBERS})\]")
-_LIST_ITEM = re.compile(r"^(?P<number>[1-9][0-9]?)\. (?=\S)", re.MULTILINE)
+# The same title line and source line before AVEYCAAP-846 gave sources a marker; the oldest have a title in the latter.
+_OLD_TITLE = re.compile(r"^Title: \[[0-9]{1,4}\] (?=[^\n]*\nURL: (?P<url>\S++)$)", re.MULTILINE)
+_OLD_LINE = re.compile(r"^\[[0-9]{1,4}\] (?:[^\n]*[^\S\n])?(?P<url>\S+)$", re.MULTILINE)
+_MARKER_OPENS = re.compile(r"<(?=(?i:cite):)")
+_CUT_MARKER = re.compile(rf" ?\(?{_MARKER_CUT}\Z")
+# A run that can open or close emphasis: not a bullet, "2*3" or "snake_case".
+_EMPHASIS = re.compile(r"(?<![\w*_])(?:\*+|_+)(?=[^\s*_])|(?<=[^\s*_])(?:\*+|_+)(?![\w*_])")
 
 
-def _list_items(text: str) -> list[int]:
-    return [int(item["number"]) for item in _LIST_ITEM.finditer(text)]
+def marker(number: int) -> str:
+    """How the model is shown source number, and what it writes to cite it."""
+    return f"{_MARKER_START}{number}>"
 
 
 def escape_markers(text: str) -> str:
-    """text with every [N] or [N, M] it holds in fullwidth brackets, so page text cannot cite a source."""
-    return _PAGE_MARKER.sub(lambda m: f"\uff3b{m['numbers']}\uff3d", text)
+    """text with the start of every marker it holds in a fullwidth bracket, so page text cannot name a source."""
+    return _MARKER_OPENS.sub("\uff1c", text)
 
 
 def replayed_urls(output: object) -> list[str]:
@@ -573,7 +554,7 @@ def map_text(content: str | list[Any], change: Callable[[str], str]) -> str | li
 
 def _link_parts(match: re.Match[str], registry: CitationRegistry) -> tuple[WebSource | None, str, str]:
     """A model-written link's listed source, its text without URLs, and what a bare URL leaves to the sentence."""
-    text = _BARE_URLS.sub("", match["link_text"] or "").strip()
+    text = _BARE_URLS.sub("", _MARKERS.sub("", match["link_text"] or "")).strip()
     text = "" if _NUMBER_TEXT.fullmatch(text) else text
     if not match["bare"]:
         return registry.cited_url(match["dest"] or match["auto"] or ""), text, ""
@@ -585,10 +566,6 @@ def _link_parts(match: re.Match[str], registry: CitationRegistry) -> tuple[WebSo
 def _shows_text(text: str, source: WebSource) -> bool:
     """Whether a link's text stays before its citation: not when only the domain the citation shows."""
     return text.lower().removeprefix("www.") not in ("", source.label)
-
-
-def _ends_clause(char: str) -> bool:
-    return char in _MARKDOWN_AFTER or (category(char)[0] == "P" and char not in _NOT_AFTER)
 
 
 def _url_citation_titles(items: list[object]) -> dict[str, str]:
@@ -603,7 +580,7 @@ def _url_citation_titles(items: list[object]) -> dict[str, str]:
 
 
 class CitationRewriter:
-    """Rewrites one streamed answer. Web markers stay text inside backtick code spans and fences; file markers do not.
+    """Rewrites one streamed answer. In code, web markers are left out, since a link would not show there.
 
     files maps the file ids file_search returned in this response to their filenames, best first. sources is
     None when web citations are off.
@@ -615,23 +592,16 @@ class CitationRewriter:
         self.annotations: list[Annotation] = []
         self._out: list[str] = []
         self._out_len = 0
-        # Raw text not yet rewritten starts at _start in _buf, after one character of context. _offset is where
-        # _buf starts in the raw answer.
+        # Raw text not yet rewritten starts at _start in _buf, after one character of context.
         self._buf = ""
         self._start = 0
-        self._offset = 0
         # The length of the backtick run that opened the code we are in (3 for any fence), else 0.
         self._code = 0
-        # Where the last [N] left as text ends, so "[9][1]" and "x[1][2]" stay text whole.
-        self._text_end = -1
-        # Whether the output since the last newline is only whitespace, its last two characters, and where the
-        # last inserted link ends in it.
-        self._line_start = True
-        self._tail = ""
-        self._link_end = -1
-        self._last_visible = ""
+        # The sources cited since the last text, so a link and the marker of its source give one link.
+        self._just_cited: list[WebSource] = []
         self._links = 0
         self._token, self._hold = (_TOKEN, _HOLD) if sources is None else (_TOKEN_LINKS, _HOLD_LINKS)
+        self._in_code = _CODE if sources is None else _CODE_MARKERS
 
     @property
     def text(self) -> str:
@@ -645,7 +615,8 @@ class CitationRewriter:
 
     def finish(self) -> tuple[str, int]:
         """Like feed() for the held tail. If nothing was cited, the best file file_search returned is."""
-        step = self._rewrite(len(self._buf))
+        cut = _CUT_MARKER.search(self._buf, self._start) if self._sources else None
+        step = self._rewrite(cut.start() if cut else len(self._buf))
         if not self.annotations and self._files:
             file_id, filename = next(iter(self._files.items()))
             self.annotations.append(
@@ -657,14 +628,16 @@ class CitationRewriter:
         first_out, first_annotation = len(self._out), len(self.annotations)
         buf, i = self._buf, self._start
         while i < end:
-            match = (_CODE[self._code] if self._code else self._token).search(buf, i, end)
+            match = (self._in_code[self._code] if self._code else self._token).search(buf, i, end)
             if match is None:
                 self._emit(buf[i:end])
                 break
-            if not self._code and match["numbers"]:
+            groups = match.groupdict()
+            if groups.get("marker"):
                 i = self._marker(match, i)
                 continue
             self._emit(buf[i : match.start()])
+            i = match.end()
             if match["pipe"] or match["bracket"] or match["round"]:
                 self._file(match)
             elif self._code:
@@ -674,80 +647,41 @@ class CitationRewriter:
                 self._code = min(len(match["ticks"]), 3)
                 self._emit(match[0])
             else:
-                i = self._model_link(match)
-                continue
-            i = match.end()
+                self._model_link(match)
         keep = max(end - 1, 0)
-        self._buf, self._start, self._offset = buf[keep:], end - keep, self._offset + keep
+        self._buf, self._start = buf[keep:], end - keep
         return "".join(self._out[first_out:]), first_annotation
 
-    def _cites(self, match: re.Match[str]) -> bool | None:
-        """Whether a web marker reads as a citation, not a list, interval, index or numbered line. None when it
-        does and sits alone in parentheses, as in "([1])", which then wrap its links."""
-        before = self._buf[match.start() - 1 : match.start()]
-        after = self._buf[match.end() : match.end() + 2]  # fewer only at the end of the answer, see _HOLD
-        if self._line_start or (before.isascii() and before.isalnum()):
-            return False
-        if before == "]" and self._offset + match.start() == self._text_end:
-            return False
-        if before == "(" and self._tail[:1].isspace() and after[:1] == ")":
-            return None
-        if before in _NOT_BEFORE and not (before == "," and self._out_len - 1 == self._link_end):
-            return False
-        if self._last_visible in _NOT_AFTER_VALUE:
-            return False
-        if "," in match["numbers"] and not (self._tail[1:] == " " and self._tail[:1].isalnum()):
-            return False
-        # A colon ending the line introduces a list, as in "include [4]:"; elsewhere it makes a label.
-        if not after or after[0] in "\r\n" or _ends_clause(after[0]) or after in (":\n", ":\r"):
-            return True
-        if after[0] not in " \t" or after[1:] == "=":
-            return False
-        return "," not in match["numbers"] or after[1:] in ("", "[", "\r", "\n")
-
     def _marker(self, match: re.Match[str], start: int) -> int:
-        """The text from start and the web marker after it. One that cites only an MCP tool's list items is left
-        out, with the space before it and the parentheses around it. Returns where it ends in _buf."""
+        """The text from start and the marker after it, as links to the sources it names. Without one to link, the
+        space before it and the parentheses around it go too. Returns where it ends in _buf."""
+        assert self._sources is not None  # markers are only tokens when web citations are on
         text = self._buf[start : match.start()]
-        wrap = "(" if text.endswith("(") and self._buf[match.end() : match.end() + 1] == ")" else ""
-        space = " " if text.removesuffix(wrap).endswith(" ") else ""
-        self._emit(text.removesuffix(space + wrap))
-        before = self._save()
-        self._emit(space + wrap)
-        if self._only_tool_items(match) and (cites := self._cites(match)) is not False:
-            self._restore(before)
-            return match.end() + (cites is None)
-        self._web(match)
-        return match.end()
+        wrapped = text.endswith("(") and self._buf[match.end() : match.end() + 1] == ")"
+        text = text.removesuffix("(") if wrapped else text
+        spaced = text.removesuffix(" ")
+        self._emit(spaced)
+        named = [self._sources.cited(int(n)) for n in re.findall(r"\d{1,9}", match["marker"])]
+        sources = [s for s in dict.fromkeys(named) if s and s not in self._just_cited]
+        if sources and not self._code and self._links < _MAX_LINKS:
+            self._emit(text[len(spaced) :])
+            for source in sources:
+                self._chip(source)
+        return match.end() + wrapped
 
-    def _only_tool_items(self, match: re.Match[str]) -> bool:
-        """Whether all of a web marker's numbers may be an MCP tool's list items."""
-        sources = self._sources
-        return sources is not None and all(sources.names_tool_item(int(n)) for n in match["numbers"].split(","))
-
-    def _web(self, match: re.Match[str], linked: WebSource | None = None) -> None:
-        """A web marker; linked is a source the link just before it cites already."""
-        numbers = [int(n) for n in match["numbers"].split(",")]
-        if self._sources is not None:
-            numbers = [n for n in numbers if not self._sources.names_tool_item(n)] or numbers
-        sources = [s for n in numbers if self._sources and (s := self._sources.cited(n))]
-        cites = self._cites(match)
-        complete = len(sources) == len(numbers)
-        sources = [s for s in sources if s != linked]
-        if cites is False or not complete or self._links + len(sources) > _MAX_LINKS:
-            self._text_end = self._offset + match.end()
-            self._emit(match[0])
+    def _chip(self, source: WebSource) -> None:
+        """A link to source in parentheses, after a space. Past the limit nothing is added."""
+        if self._links >= _MAX_LINKS:
             return
-        for k, source in enumerate(sources):
-            if cites is None:
-                if k:
-                    self._emit(", ")
-            elif k or (self._out and not self._out[-1][-1].isspace()):
-                self._emit(" ")
-            self._cite(source, f"[{source.label}]({source.target})" if cites is None else None)
-
-    def _cite(self, source: WebSource, link: str | None = None) -> None:
-        link = link or f"([{source.label}]({source.target}))"
+        # A space after an emphasis opener would leave its asterisks as text.
+        if (
+            self._out
+            and not self._out[-1][-1].isspace()
+            and category(self._out[-1][-1]) != "Ps"
+            and not self._opens_emphasis()
+        ):
+            self._emit(" ")
+        link = f"([{source.label}]({source.target}))"
         self.annotations.append(
             OpenAIResponseAnnotationCitation(
                 start_index=self._out_len,
@@ -756,105 +690,42 @@ class CitationRewriter:
                 title=source.title,
             )
         )
+        cited = [*self._just_cited, source]
         self._emit(link)
-        self._link_end = self._out_len
+        self._just_cited = cited
         self._links += 1
 
-    def _model_link(self, match: re.Match[str]) -> int:
+    def _model_link(self, match: re.Match[str]) -> None:
         """A link the model wrote becomes a citation if its URL is a listed source, else its text alone. Text
-        that is only a URL or the source's domain is dropped. Returns where the link ends in _buf, past the
-        markers after it when one of them cites its source again."""
+        that is only a URL or the source's domain is dropped."""
         assert self._sources is not None  # links are only tokens when web citations are on
         source, text, trailing = _link_parts(match, self._sources)
-        end = match.start("after") if match["after"] else match.end()
+        space = match["space"] or ""
         if source is None and self._sources.given(match):
-            self._emit(self._buf[match.start() : end])  # the user's or operator's own URL: the link stays as written
-            return end
+            self._emit(match[0])  # the user's or operator's own URL: the link stays as written
+            return
         if source is None or self._links >= _MAX_LINKS:
             if not text and self._after_label():
                 # "Source: <url>" would be left as "Source:"; the domain stays, as text.
                 text = _plain_domain((match["dest"] or match["auto"] or match["bare"] or "").rstrip(_URL_TRAILING))
             kept = f"({text})" if text and match["lparen"] else text
-            self._emit(f"{match['space'] or ''}{kept}" if kept else "")
-            self._emit(trailing)
-            return end
-        before = self._save()
-        self._emit(match["space"] or "")
-        shown = _shows_text(text, source)
-        if shown:
-            self._emit(text)
-        self._chip(source)
-        self._emit(trailing)
-        if not match["after"] or trailing.strip("*_") or not self._cited_again(source, match):
-            return end
-        # One link for the source: after the closers when its text stays, so "**Name** (link)" keeps its bold.
-        self._restore(before)
-        self._emit(match["space"] or "")
-        if shown:
-            self._emit(f"{text}{match['closers']} ")
-            self._cite(source)
+            self._emit(f"{space}{kept}" if kept else "")
         else:
-            self._chip(source)
-            self._emit(trailing + match["closers"])
-        for marker in _MARKERS.finditer(self._buf, match.start("cited"), match.end()):
-            if not self._only_tool_items(marker) or self._cites(marker) is False:
-                self._web(marker, linked=source)
-        return match.end()
-
-    def _cited_again(self, source: WebSource, match: re.Match[str]) -> bool:
-        """Whether a marker after a link, as it would be read once the link is out, cites the link's source."""
-        assert self._sources is not None
-        saved = self._save()
-        self._emit(self._buf[match.start("closers") : match.start("cited")])
-        try:
-            for marker in _MARKERS.finditer(self._buf, match.start("cited"), match.end()):
-                if not self._cites(marker):
-                    return False
-                cited = [self._sources.cited(int(n)) for n in marker["numbers"].split(",")]
-                if source in cited and all(cited):
-                    return True
-            return False
-        finally:
-            self._restore(saved)
-
-    def _chip(self, source: WebSource) -> None:
-        # A space after an emphasis opener would leave its asterisks as text.
-        if self._out and not self._out[-1][-1].isspace() and not self._opens_emphasis():
-            self._emit(" ")
-        self._cite(source)
+            cited = source in self._just_cited
+            shown = _shows_text(text, source)
+            if shown or not cited:
+                self._emit(space + (text if shown else ""))
+            if not cited:
+                self._chip(source)
+        self._emit(trailing)
 
     def _opens_emphasis(self) -> bool:
-        """Whether the output ends in a run of "*" or "_" that opens emphasis."""
-        tail = "".join(self._out[-8:])[-8:]
-        rest = tail.rstrip("*_")
-        return rest != tail and (not rest or rest[-1].isspace() or category(rest[-1])[0] == "P")
-
-    def _save(self) -> tuple[Any, ...]:
-        return (
-            len(self._out),
-            len(self.annotations),
-            self._out_len,
-            self._tail,
-            self._last_visible,
-            self._line_start,
-            self._link_end,
-            self._links,
-            self._text_end,
-        )
-
-    def _restore(self, saved: tuple[Any, ...]) -> None:
-        """Undo output of the current _rewrite call since saved, which has not been returned yet."""
-        out, annotations, *state = saved
-        del self._out[out:], self.annotations[annotations:]
-        (
-            self._out_len,
-            self._tail,
-            self._last_visible,
-            self._line_start,
-            self._link_end,
-            self._links,
-            self._text_end,
-        ) = state
+        """Whether the output ends in a run of "*" or "_" that opens emphasis: one no earlier run on its line opened."""
+        if self._out[-1][-1] not in "*_":
+            return False
+        line = "".join(self._out).rsplit("\n", 1)[-1]
+        before = line.rstrip(line[-1])
+        return _EMPHASIS.findall(before + " ").count(line[len(before) :]) % 2 == 0
 
     def _after_label(self) -> bool:
         """Whether the output ends in a label ("Source:") or a list marker, which a removed link would leave
@@ -884,8 +755,5 @@ class CitationRewriter:
         if text:
             self._out.append(text)
             self._out_len += len(text)
-            self._tail = (self._tail + text)[-2:]
-            if visible := text.rstrip():
-                self._last_visible = visible[-1]
-            line = text.rsplit("\n", 1)
-            self._line_start = (len(line) == 2 or self._line_start) and (not line[-1] or line[-1].isspace())
+            if text.strip(" \t*_"):  # a source is still just cited past the end of its bold or italics
+                self._just_cited = []

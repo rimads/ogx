@@ -13,6 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from ogx.providers.inline.responses.builtin.responses.streaming import (
+    _MAX_SKIPPED_TURNS,
     _MAX_TOOL_CALLS_REACHED_PROMPT,
     _MAX_TOOL_CALLS_RETRY_PROMPT,
     parse_tool_limits,
@@ -84,7 +85,7 @@ def _skipped(call, tool_call_id):
 async def test_tool_limit_skips_later_calls_and_reports_once(
     openai_responses_impl, mock_inference_api, mock_responses_store, web_search_tool, calc_server, stream
 ):
-    """Past calc's limit a call is skipped, one item names it, and the next turn answers without tools."""
+    """Past calc's limit a call is skipped, one item names it, and the next turn still offers the other tool."""
     mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(["run_calculator"] * 3)
 
     created = await _create_with_calc(
@@ -98,8 +99,8 @@ async def test_tool_limit_skips_later_calls_and_reports_once(
     assert sorted(_offered_tool_names(calls[1])) == ["run_calculator", "web_search"]
     assert _offered_tool_names(calls[2]) == ["web_search"]
     assert "reached for: run_calculator" in calls[2].args[0].messages[-1].content
-    assert calls[3].args[0].tools is None
-    assert calls[3].args[0].messages[-1].content == _MAX_TOOL_CALLS_REACHED_PROMPT
+    assert _offered_tool_names(calls[3]) == ["web_search"]
+    assert "reached for: run_calculator" in calls[3].args[0].messages[-1].content
     assert "calc call limit (2)" in _skipped(calls[3], "call_2_0")[0].content
     assert _calls_made(result) == ["mcp_call", "mcp_call"]
     assert _limits_reached(result) == [("calc", 2)]
@@ -397,11 +398,62 @@ async def test_list_timeout_does_not_apply_to_other_mcp_servers(
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_model_repeating_a_used_up_tool_gets_one_answer_turn_without_tools(
+async def test_a_search_past_its_limit_leaves_every_tool_with_calls_left(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server, stream
+):
+    """After a turn with only a search past the limit, the calculator and page reads still run (AVEYCAAP-859)."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
+        ["web_search", "web_search", "run_calculator", [_PAGE]]
+    )
+
+    created = await _create_with_calc(
+        openai_responses_impl, stream=stream, metadata={"avey_tool_limits": "calc=20,web_page=1,web_search=1"}
+    )
+    result = created[0] if stream else created
+
+    assert web_search_tool.invoke_tool.await_count == 2
+    assert calc_server.invoke.await_count == 1
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert len(calls) == 5
+    for call in calls[1:4]:
+        assert sorted(_offered_tool_names(call)) == ["run_calculator", "web_search"]
+        assert (
+            call.args[0].messages[-1].content == "Web searches are used up for this response; you may still open pages."
+        )
+    assert _offered_tool_names(calls[4]) == ["run_calculator"]
+    assert _calls_made(result) == ["web_search_call", "mcp_call", "web_search_call"]
+    assert _limits_reached(result) == [("web_search", 1)]
+    assert result.status == "completed"
+    assert _answer_text(result) == _ANSWER
+
+
+async def test_a_skipped_turn_with_no_tool_left_asks_for_the_answer(
+    openai_responses_impl, mock_inference_api, web_search_tool, calc_server
+):
+    """Once every tool is used up, one more call gets the answer turn, not another try."""
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
+        ["web_search", ["run_calculator", _PAGE], "run_calculator"]
+    )
+
+    result = await _create_with_calc(
+        openai_responses_impl, metadata={"avey_tool_limits": "calc=1,web_page=1,web_search=1"}
+    )
+
+    calls = mock_inference_api.openai_chat_completion.call_args_list
+    assert calls[2].args[0].tools is None
+    assert len(calls) == 3
+    assert calc_server.invoke.await_count == 1
+    assert result.status == "completed"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_model_repeating_a_used_up_tool_must_answer_without_tools(
     openai_responses_impl, mock_inference_api, web_search_tool, calc_server, stream
 ):
     """calc is still offered, so calling used-up web_search every turn would run to max_infer_iters without this."""
-    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(["web_search"] * 2)
+    mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
+        ["web_search"] * (1 + _MAX_SKIPPED_TURNS)
+    )
 
     created = await _create_with_calc(
         openai_responses_impl, stream=stream, metadata={"avey_tool_limits": "web_page=0,web_search=1"}
@@ -410,11 +462,13 @@ async def test_model_repeating_a_used_up_tool_gets_one_answer_turn_without_tools
 
     assert web_search_tool.invoke_tool.await_count == 1
     calls = mock_inference_api.openai_chat_completion.call_args_list
-    assert len(calls) == 3
-    assert _offered_tool_names(calls[1]) == ["run_calculator"]
-    assert calls[2].args[0].tools is None
-    assert calls[2].args[0].tool_choice is None
-    assert calls[2].args[0].messages[-1].content == _MAX_TOOL_CALLS_REACHED_PROMPT
+    *earlier, last = calls
+    assert len(calls) == 2 + _MAX_SKIPPED_TURNS
+    for call in earlier[1:]:
+        assert _offered_tool_names(call) == ["run_calculator"]
+    assert last.args[0].tools is None
+    assert last.args[0].tool_choice is None
+    assert last.args[0].messages[-1].content == _MAX_TOOL_CALLS_REACHED_PROMPT
     assert result.status == "completed"
     assert _answer_text(result) == _ANSWER
     assert _limits_reached(result) == [("web_search", 1)]
@@ -434,7 +488,7 @@ async def test_server_call_on_the_answer_turn_is_not_run(
 ):
     """A server-side call on the answer turn is dropped: not run, not counted, and the response still completes."""
     mock_inference_api.openai_chat_completion.side_effect = _scripted_tool_calls(
-        ["web_search", "web_search", "run_calculator"]
+        ["web_search"] * (1 + _MAX_SKIPPED_TURNS) + ["run_calculator"]
     )
 
     created = await _create_with_calc(
@@ -442,7 +496,7 @@ async def test_server_call_on_the_answer_turn_is_not_run(
     )
     result = created[0] if stream else created
 
-    assert len(mock_inference_api.openai_chat_completion.call_args_list) == 3
+    assert len(mock_inference_api.openai_chat_completion.call_args_list) == 2 + _MAX_SKIPPED_TURNS
     assert calc_server.invoke.await_count == 0
     assert _calls_made(result) == ["web_search_call"]
     assert result.status == "completed"

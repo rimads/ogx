@@ -299,6 +299,9 @@ def without_tool_limits(metadata: dict[str, str] | None) -> dict[str, str] | Non
     return {k: v for k, v in metadata.items() if k != TOOL_LIMITS_METADATA_KEY} or None
 
 
+# Turns in a response whose server-side calls were all skipped, after which the model must answer. Each uses one of
+# max_infer_iters, so leave room for them above the calls a response may make.
+_MAX_SKIPPED_TURNS = 3
 _MAX_TOOL_CALLS_REACHED_PROMPT = (
     "The tool call limit for this response has been reached. Do not call any more tools. "
     "Answer the request now using the tool results you already have."
@@ -857,7 +860,8 @@ class StreamingResponseOrchestrator:
         n_iter = 0
         n_hallucinated_retries = 0
         last_completion_result: ChatCompletionResult | None = None
-        # Set after a turn whose server-side calls were all skipped: the next turn gets no tools.
+        n_skipped_turns = 0
+        # Set when skipped calls leave no tool to offer, or after _MAX_SKIPPED_TURNS: the next turn gets no tools.
         force_answer = False
 
         try:
@@ -1165,10 +1169,12 @@ class StreamingResponseOrchestrator:
                     and not has_hallucinated_retries
                     and self.accumulated_builtin_tool_calls == executed_before
                 ):
-                    # Every call was skipped; with other tools still offered the model can repeat this until
-                    # max_infer_iters, so the next turn has no tools and must answer.
-                    logger.info("Every server-side tool call was skipped, asking for an answer without tools")
-                    force_answer = True
+                    # Every call was skipped. Tools with calls left stay on offer, but the model can repeat this
+                    # until max_infer_iters, so after a few such turns the next one has no tools and must answer.
+                    n_skipped_turns += 1
+                    if n_skipped_turns >= _MAX_SKIPPED_TURNS or not self._has_server_tool_left(base_tools):
+                        logger.info("Every server-side tool call was skipped, asking for an answer without tools")
+                        force_answer = True
 
                 n_iter += 1
                 # After first iteration, reset tool_choice to "auto" to let model decide freely
@@ -1407,6 +1413,18 @@ class StreamingResponseOrchestrator:
             # One function serves searches and page reads, so it stays while either has calls left.
             return self._limit_reached("web_search") and self._limit_reached("web_page")
         return self._limit_reached(self._tool_limit_key(name, None))
+
+    def _has_server_tool_left(self, tools: list[Any] | None) -> bool:
+        """Whether any of these is a server-side tool with calls left."""
+        function_names = self._function_tool_names()
+        over_cap = self.max_tool_calls is not None and self.accumulated_builtin_tool_calls >= self.max_tool_calls
+        names = [tool.get("function", {}).get("name") for tool in tools or []]
+        return any(
+            name not in function_names
+            and self._is_server_side_tool(name)
+            and not self._is_used_up(name, function_names, over_cap)
+            for name in names
+        )
 
     def _web_limit_nudge(self, offered: list[str]) -> str | None:
         """Tell the model which half of the shared web_search function is used up while the other half is left.

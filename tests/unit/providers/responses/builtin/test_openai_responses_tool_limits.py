@@ -743,12 +743,11 @@ async def test_skipped_calls_leave_no_item_and_failed_page_reads_stay_visible(
         output_ids = {item.id for item in result.output}
         item_events = _item_events(events)
         assert {item_id for _, item_id in item_events} == output_ids
-        # A call that ran sends its arguments after its item is added.
+        # The arguments of a web search are not sent: it has no event for them, and it is not a function call.
         first_id = result.output[0].id
-        assert [kind for kind, item_id in item_events if item_id == first_id][:3] == [
+        assert [kind for kind, item_id in item_events if item_id == first_id][:2] == [
             "response.output_item.added",
-            "response.function_call_arguments.delta",
-            "response.function_call_arguments.done",
+            "response.web_search_call.in_progress",
         ]
         numbers = [e.sequence_number for e in events]
         assert numbers == sorted(set(numbers))

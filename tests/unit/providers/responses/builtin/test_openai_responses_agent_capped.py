@@ -315,7 +315,7 @@ def _assert_consistent(response, events, stream):
         return text
     assert _streamed_text(events) == text
     for event in events:
-        if event.type == "response.content_part.done" and event.content_index == 0:
+        if event.type == "response.content_part.done" and event.part.type == "output_text":
             assert event.part.text == text
         if event.type == "response.output_item.done" and isinstance(event.item, OpenAIResponseMessage):
             assert event.item.content[0].text == text

@@ -1513,7 +1513,8 @@ class OpenAIResponsesImpl:
                             failed_response = stream_chunk.response
                         case "response.output_item.done":
                             item = stream_chunk.item
-                            output_items.append(item)
+                            if item.id not in orchestrator.unlisted_item_ids:
+                                output_items.append(item)
                         case _:
                             pass  # Other event types
 

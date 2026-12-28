@@ -1419,7 +1419,6 @@ class OpenAIResponsesImpl:
         if citations:
             # After compaction, which converts the history again.
             show_replayed_web_calls(all_input, messages, citations)
-            messages = citations.with_markers(messages)
             citations.mark_listed(messages)
             citations.note_given(messages)
 

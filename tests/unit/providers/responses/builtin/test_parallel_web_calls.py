@@ -43,7 +43,6 @@ _ANSWER = "The answer."
 
 async def _sequential(
     self,
-    function_tool_calls,
     non_function_tool_calls,
     crd,
     output_messages,
@@ -145,9 +144,7 @@ async def _sequential(
         self.accumulated_builtin_tool_calls += 1
         if limit_key:
             self.tool_calls_by_key[limit_key] = self.tool_calls_by_key.get(limit_key, 0) + 1
-    async for event in PARALLEL(
-        self, function_tool_calls, [], crd, output_messages, next_turn_messages, approval_request_id
-    ):
+    async for event in PARALLEL(self, [], crd, output_messages, next_turn_messages, approval_request_id):
         yield event
 
 

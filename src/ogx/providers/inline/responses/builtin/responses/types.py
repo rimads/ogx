@@ -114,6 +114,15 @@ class ToolExecutionResult(BaseModel):
 
 
 @dataclass
+class StreamedReasoning:
+    """A reasoning item as it streams: its place in the output and the text so far."""
+
+    item_id: str
+    output_index: int
+    text: list[str] = field(default_factory=list)
+
+
+@dataclass
 class ChatCompletionResult:
     """Result of processing streaming chat completion chunks."""
 
@@ -134,6 +143,12 @@ class ChatCompletionResult:
     annotations: list[Annotation] = field(default_factory=list)
     # Argument events of server-side tool calls by tool call index, sent only if the call runs
     held_argument_events: dict[int, list[OpenAIResponseObjectStream]] = field(default_factory=dict)
+    # Reasoning items in the order they were announced
+    reasoning_items: list[StreamedReasoning] = field(default_factory=list)
+    # The message's place in the output, None when it was never announced
+    message_output_index: int | None = None
+    # Places in the output of the function calls announced to the client, by tool call index
+    function_call_output_indexes: dict[int, int] = field(default_factory=dict)
 
     @property
     def content_text(self) -> str:

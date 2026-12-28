@@ -131,7 +131,7 @@ async def test_finding_in_an_opened_page_keeps_its_number(openai_responses_impl,
         mock_inference_api,
         f"Read {EN_PAGE}",
         [({"url": EN_PAGE}, EN_PAGE, "Influenza vaccine"), ({"url": EN_PAGE, "query": "fever"}, EN_PAGE, "")],
-        f"Fever <cite:1>. Source: {EN_PAGE}",
+        f"Fever [1]. Source: {EN_PAGE}",
     )
 
     assert [_listed(text) for text in _tool_messages(mock_inference_api)] == [{1: EN_PAGE}, {1: EN_PAGE}]
@@ -145,7 +145,7 @@ async def test_a_page_opened_after_a_search_keeps_the_search_number(openai_respo
         openai_responses_impl,
         mock_inference_api,
         [{"query": "q"}, {"url": SITES[1]}],
-        f"Read {SITES[1]} and <cite:2>.",
+        f"Read {SITES[1]} and [2].",
         [[(SITES[0], "One"), (SITES[1], "Two")]],
     )
 
@@ -194,7 +194,7 @@ async def test_a_page_read_in_an_earlier_turn_is_still_cited(
         mock_inference_api,
         question,
         [({"url": EN_PAGE}, EN_PAGE, "Influenza vaccine")],
-        "Fever <cite:1>.",
+        "Fever [1].",
     )
     assert _cited(turn1) == [(EN_PAGE, "Influenza vaccine")]
 
@@ -204,7 +204,7 @@ async def test_a_page_read_in_an_earlier_turn_is_still_cited(
         openai_responses_impl,
         mock_inference_api,
         [{"query": "q"}],
-        f"Again <cite:1>, also <cite:2>. Source: {EN_PAGE}",
+        f"Again [1], also [2]. Source: {EN_PAGE}",
         [[(SITES[0], "One")]],
     )
     turn2 = await _with_previous(_run, openai_responses_impl, mock_inference_api, turn1.id)
@@ -313,7 +313,7 @@ def test_an_earlier_answer_keeps_its_link_to_a_url_the_user_wrote():
     earlier = OpenAIAssistantMessageParam(content=f"From [your page]({EN_PAGE}), [made up]({MADE_UP}) and {SITES[0]}.")
 
     shown = registry.with_numbered_links([earlier])[0].content
-    assert shown == f"From [your page]({EN_PAGE}), made up and <cite:1>."
+    assert shown == f"From [your page]({EN_PAGE}), made up and [1]."
 
 
 # A removed link leaves no empty label or list item: its domain stays as text. Elsewhere it leaves nothing.

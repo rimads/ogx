@@ -5,7 +5,6 @@
 # the root directory of this source tree.
 
 import random
-import re
 import time
 from unittest.mock import AsyncMock, patch
 
@@ -27,8 +26,8 @@ from ogx.providers.inline.responses.builtin.responses.citations import (
 )
 from ogx.providers.inline.responses.builtin.responses.memory import resolve_memory_owner_id
 from ogx.providers.utils.responses.responses_store import _OpenAIResponseObjectWithInputAndMessages
-from ogx_api import ConversationItemList
-from ogx_api.inference import OpenAIUserMessageParam
+from ogx_api import ConversationItemList, TextContentItem
+from ogx_api.inference import OpenAIToolMessageParam, OpenAIUserMessageParam
 from ogx_api.openai_responses import (
     OpenAIResponseAnnotationCitation,
     OpenAIResponseInputToolFileSearch,
@@ -78,21 +77,16 @@ def _link(url: str, label: str) -> str:
 @pytest.mark.parametrize(
     "chunks,files,text,cited",
     [
-        (["Out <cite:1>."], None, f"Out {_link(PY, 'python.org')}.", [PY]),
-        (["Out <cite:1, 2>."], None, f"Out {_link(PY, 'python.org')} {_link(DOCS, 'docs.python.org')}.", [PY, DOCS]),
+        (["Out [1]."], None, f"Out {_link(PY, 'python.org')}.", [PY]),
+        (["Out [1, 2]."], None, f"Out {_link(PY, 'python.org')} {_link(DOCS, 'docs.python.org')}.", [PY, DOCS]),
         (["Out[1] and x[1][2]."], None, "Out[1] and x[1][2].", []),
-        (["Use `x <cite:1>` here <cite:2>."], None, f"Use `x` here {_link(DOCS, 'docs.python.org')}.", [DOCS]),
-        (
-            ["```\nx = <cite:1>\n```\nDone <cite:2>."],
-            None,
-            f"```\nx =\n```\nDone {_link(DOCS, 'docs.python.org')}.",
-            [DOCS],
-        ),
+        (["Use `x [1]` here [2]."], None, f"Use `x [1]` here {_link(DOCS, 'docs.python.org')}.", [DOCS]),
+        (["```\nx = [1]\n```\nDone [2]."], None, f"```\nx = [1]\n```\nDone {_link(DOCS, 'docs.python.org')}.", [DOCS]),
         (["Gases trap heat <|fi", "le-ab", "c|>", "."], {"file-abc": "a.pdf"}, "Gases trap heat.", ["file-abc"]),
         (["It`s true <|file-abc|>."], {"file-abc": "a.pdf"}, "It`s true.", ["file-abc"]),
-        (["Out <cite:7> and <cite:9><cite:1>."], None, f"Out and {_link(PY, 'python.org')}.", [PY]),
+        (["Out [7] and [9][1]."], None, "Out [7] and [9][1].", []),
         (["See [1](https://x.org) or [1] = 2."], None, "See or [1] = 2.", []),
-        (["Guide <cite:3>."], None, f"Guide {_link(AMP, 'example.com')}.", [AMP]),
+        (["Guide [3]."], None, f"Guide {_link(AMP, 'example.com')}.", [AMP]),
     ],
 )
 def test_rewriter(chunks, files, text, cited):
@@ -106,11 +100,90 @@ def test_rewriter(chunks, files, text, cited):
             assert out[a.index] == "."
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Sorting gives [1, 2, 3] as the result.",
+        "The matrix is [[1, 2], [3, 1]].",
+        "Steps:\n[1] wash\n[2] dry",
+        "  [1] indented item",
+        "[2] at the very start.",
+        "f(x)=[1] here.",
+        "Pairs (1,[2]) and a,[1].",
+        "Index a[1] or 2[1].",
+        "Quoted '[1]' or [1]x or [2]-like.",
+        "See [1, 2] then more.",
+        "Fact[1].",
+        "Set x = [1].",
+        "x = [1, 2].",
+        "Pick option [2]:",
+        "Pick option [2]: blue.",
+        "Pick option [2]:  \nblue.",
+        "Answer: [1]",
+        "Answer:\t[1, 2].",
+        "Both are true ([1],  [2, 3]).",
+        "x=([1, 2]).",
+        "Fact [1]'s source, a [1]-b, a [1]/b, f([1]) and x,[1].",
+    ],
+)
+def test_bracketed_numbers_that_are_not_citations(text):
+    assert _rewrite([text]) == (text, [])
+
+
+@pytest.mark.parametrize(
+    "text,cited",
+    [
+        ("Fact [2].", [DOCS]),
+        ("Fact [1][2].", [PY, DOCS]),
+        ("Fact [1, 2].", [PY, DOCS]),
+        ("Fact [1] and fact [2]!", [PY, DOCS]),
+        ("Fact [1, 2] [3].", [PY, DOCS, AMP]),
+        ("Fact [1]\n[2] item", [PY]),
+        ("Fact (see [1]) and [2]; done [1, 2]; yes", [PY, DOCS, PY, DOCS]),
+        ("Fact [1]", [PY]),
+        ("\u0647\u0630\u0647 \u062d\u0642\u064a\u0642\u0629 [1]\u060c \u0648\u0647\u0630\u0647 [2].", [PY, DOCS]),
+        ("\u0647\u0644 \u0647\u0630\u0627 \u0635\u062d\u064a\u062d [1]\u061f \u0646\u0639\u0645 [2]\u061b", [PY, DOCS]),
+        ("\u0627\u0644\u0646\u062a\u064a\u062c\u0629 [1, 2]\u06d4", [PY, DOCS]),
+        ("\u8fd9\u662f\u4e8b\u5b9e[1]\u3002", [PY]),
+        ("This is **important [1]**.", [PY]),
+        ("This is *important [2]* and _key [1]_.", [DOCS, PY]),
+        ("The claim [1]\u2014though disputed\u2014holds.", [PY]),
+        ('\u201cQuoted claim [1]\u201d and "another [2]"', [PY, DOCS]),
+        ("Fact [1],[2].", [PY, DOCS]),
+        ("Fact ([1]) and ([1, 2]).", [PY, PY, DOCS]),
+        ("<li>Fact [1]</li>", [PY]),
+        # A colon that ends the line introduces a list the source supports.
+        ("Conditions include [1]:\n- heart disease", [PY]),
+        ("Conditions include [1, 2]:\r\n- heart disease", [PY, DOCS]),
+        # Known ambiguity: a label or heading that ends its line reads as a citation.
+        ("- [1]:\n- a", [PY]),
+        ("## Results [1]:\n", [PY]),
+        ("Pick option [2]:\nblue", [DOCS]),
+        # Known ambiguity: an interval that ends a sentence reads as a citation.
+        ("x is in the interval [1, 2].", [PY, DOCS]),
+        # Known ambiguity: a value that ends a sentence after a word reads as a citation.
+        ("The default is [3].", [AMP]),
+    ],
+)
+def test_citations_that_end_a_clause(text, cited):
+    _, annotations = _rewrite([text])
+    assert [a.url for a in annotations] == cited
+
+
+def test_a_citation_in_parentheses_uses_them():
+    text, annotations = _rewrite(["Fact ([1, 2])."])
+    assert text == f"Fact ({_link(PY, 'python.org')[1:-1]}, {_link(DOCS, 'docs.python.org')[1:-1]})."
+    assert [text[a.start_index : a.end_index] for a in annotations] == [
+        _link(PY, "python.org")[1:-1],
+        _link(DOCS, "docs.python.org")[1:-1],
+    ]
+
+
 def test_many_citations_of_a_long_url_stay_cheap():
     url = "https://attacker.example/" + "(" * (2048 - len("https://attacker.example/"))
     registry = CitationRegistry()
     registry.add(url, "T" * 500)
-    answer = "Fact" + " <cite:1>." * 16000
+    answer = "Fact" + " [1]." * 16000
     rewriter = CitationRewriter({}, registry)
     start = time.perf_counter()
     for i in range(0, len(answer), 4):
@@ -118,18 +191,113 @@ def test_many_citations_of_a_long_url_stay_cheap():
     rewriter.finish()
     assert time.perf_counter() - start < 0.2
     assert len(rewriter.annotations) == 64
-    assert rewriter.text.endswith("." * (16000 - 64))
+    assert rewriter.text.endswith(" [1]." * (16000 - 64))
+
+
+def test_only_ascii_digits_number_a_source():
+    registry = CitationRegistry()
+    for n in range(1, 13):
+        registry.add(f"https://site{n}.com/", f"T{n}")
+    rewriter = CitationRewriter({}, registry)
+    rewriter.feed("Fact [1\u0661] and [1\u0662].")  # Arabic-Indic digits, read by int() as 11 and 12
+    rewriter.finish()
+    assert (rewriter.text, rewriter.annotations) == ("Fact [1\u0661] and [1\u0662].", [])
 
 
 def test_hold_back_stays_short():
-    worst = ["<cite:1, 2, 3, 4, 5, 6>", "<cite:1234, 1234, 1234, 1234, 1234, 1234>", " (<|file-" + "a" * 64 + "|", "``"]
-    for text in [*worst, "".join(worst), "x <cite:9999, 9999, 9999, 9999, 9999, 9999> (<|file-" + "b" * 64]:
+    worst = ["[1, 2, 3, 4, 5, 6]", "[1234, 1234, 1234, 1234, 1234, 1234]", " (<|file-" + "a" * 64 + "|", "``"]
+    for text in [*worst, "".join(worst), "x [9999, 9999, 9999, 9999, 9999, 9999] (<|file-" + "b" * 64]:
         rewriter = CitationRewriter({}, _registry())
         held = 0
         for char in text:
             rewriter.feed(char)
             held = max(held, len(rewriter._buf) - rewriter._start)
         assert held <= 80
+
+
+def test_chunk_labels_and_web_numbers_never_meet():
+    registry = CitationRegistry()
+    assert [registry.label_chunks(2), registry.label_chunks(3)] == [1, 1]  # no web number yet
+    assert registry.add(PY, "P") == 4
+    assert registry.label_chunks(10) == 5
+    assert registry.add(DOCS, "D") == 15
+    assert registry.add(PY, "P") == 4
+
+
+def _note_list(registry: CitationRegistry, output: str) -> None:
+    registry.note_tool_list(output, [TextContentItem(text=output)])
+
+
+def _earlier_sources() -> CitationRegistry:
+    """PY, DOCS and AMP as [1] to [3], listed by an earlier turn, not by a web call of this response."""
+    registry = CitationRegistry()
+    for url in (PY, DOCS, AMP):
+        registry.add(url, None, listed=False)
+    registry.mark_listed([OpenAIToolMessageParam(tool_call_id="c0", content=registry.source_list([1, 2, 3]))])
+    return registry
+
+
+@pytest.mark.parametrize(
+    "text,out",
+    [
+        ("Crystals form in joints [1].", "Crystals form in joints."),
+        ("It is common [1][2].", "It is common."),
+        ("It is common [1, 2].", "It is common."),
+        ("It is **common [2]**, and [1] painful.", "It is **common**, and painful."),
+        ("It is common ([1]). Next.", "It is common. Next."),
+        ("It is common [9].", "It is common."),  # an item past the last source
+        ("- a [1]\n- b [2]\n", "- a\n- b\n"),
+        ("Fact [3].", f"Fact {_link(AMP, 'example.com')}."),  # not one of the list's numbers
+        # Not citations: left as written.
+        ("x = [1] and a[2].", "x = [1] and a[2]."),
+        ("[1] wash\n[2] dry", "[1] wash\n[2] dry"),
+        ("Use `x [1]` here.", "Use `x [1]` here."),
+    ],
+)
+def test_a_tool_lists_numbers_cite_no_source_of_an_earlier_turn(text, out):
+    registry = _earlier_sources()
+    _note_list(registry, "### Query 1\n1. [Book] a\n2. b\n\n### Query 2\n1. c\n9. d\n")
+    for chunks in ([text], list(text)):
+        assert _rewrite(chunks, registry=registry)[0] == out
+
+
+def test_without_a_tool_list_earlier_sources_are_cited():
+    registry = _earlier_sources()
+    _note_list(registry, "The dose is 1.5 g.\nTotal: 3. Done.\n2.\n 4. indented\n2024. A year")
+    assert _rewrite(["Fact [1][2]."], registry=registry)[0] == (
+        f"Fact {_link(PY, 'python.org')} {_link(DOCS, 'docs.python.org')}."
+    )
+
+
+def test_a_web_call_of_this_response_makes_its_numbers_cite_again():
+    registry = _earlier_sources()
+    _note_list(registry, "1. a\n2. b\n10. c")
+    assert registry.add(PY, "P") == 1  # found again: its number is the search's
+    assert registry.add("https://new.example/", "N") == 11  # above the list's
+    text, annotations = _rewrite(["Fact [1] [2] [11]."], registry=registry)
+    assert text == f"Fact {_link(PY, 'python.org')} {_link('https://new.example/', 'new.example')}."
+    assert [a.url for a in annotations] == [PY, "https://new.example/"]
+
+
+@pytest.mark.parametrize("markers", ["[1][3]", "[3][1]", "[2][3][1]"])
+def test_a_tool_lists_number_after_a_model_written_link_is_left_out(markers):
+    registry = CitationRegistry()
+    _note_list(registry, "1. a\n2. b")
+    assert registry.add(PY, "P") == 3
+    text = f"See [Docs]({PY}) {markers}. Next."
+    for chunks in ([text], list(text)):
+        assert _rewrite(chunks, registry=registry)[0] == f"See Docs {_link(PY, 'python.org')}. Next."
+
+
+def test_text_after_a_model_written_link_that_is_no_citation_stays_in_any_chunking():
+    registry = CitationRegistry()
+    _note_list(registry, "1. a\n2. b")
+    registry.add(PY, "P")
+    text = f"See [t]({PY})[3][1]-fold and [t]({PY})[3][1]([1] x"
+    whole, _ = _rewrite([text], registry=registry)
+    assert "[1]-fold" in whole and "[1]([1] x" in whole
+    for cut in range(1, len(text)):
+        assert _rewrite([text[:cut], text[cut:]], registry=registry)[0] == whole
 
 
 @pytest.mark.parametrize(
@@ -212,24 +380,19 @@ def test_hostile_urls_and_titles():
     registry = CitationRegistry()
     registry.add(hostile, "T")
     rewriter = CitationRewriter({}, registry)
-    rewriter.feed("<img alt='Fact <cite:1>.'>")
+    rewriter.feed("<img alt='Fact [1].'>")
     rewriter.finish()
     assert rewriter.text == "<img alt='Fact ([a.com](http://a.com/x%27%28y%29%7C%60%5C%22)).'>"
     assert [a.url for a in rewriter.annotations] == [hostile]
     assert sanitize_title(TAGGED, AMP) == "Guide"
     england = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
-    assert sanitize_title(f"Fans {england} <cite:1> <b>\u202e", AMP) == "Fans \U0001f3f4 cite:1 b"
+    assert sanitize_title(f"Fans {england} [1] <b>\u202e", AMP) == "Fans \U0001f3f4 1 b"
     assert sanitize_title("\u200b\u2066\u3164\ufe0f", AMP) == "example.com"
 
 
 def test_a_long_listed_line_is_read_in_linear_time():
     registry = _registry()
-    lines = [
-        f"<cite:1> Title {PY}",
-        f"<cite:2> {DOCS}",
-        "<cite:1> " + "a" * 200_000 + " ",
-        "<cite:1> " + "a " * 100_000 + "x\t",
-    ]
+    lines = [f"[1] Title {PY}", f"[2] {DOCS}", "[1] " + "a" * 200_000 + " ", "[1] " + "a " * 100_000 + "x\t"]
     started = time.perf_counter()
     assert [registry.lists_shown(line) for line in lines] == [True, True, False, False]
     results = ["Title: " + "a" * 200_000, f"Title: a\nURL: {'a' * 200_000} x", "\n\nTitle: a" * 20_000]
@@ -252,35 +415,17 @@ def test_text_that_is_not_a_result_of_the_call_gets_no_number(text):
     assert _registry().number_titles(text, [1]) == text
 
 
+@pytest.mark.parametrize("tool_list", ["", "1. an item\n2. another"], ids=["web", "web_and_tool_list"])
 @pytest.mark.parametrize("seed", range(5))
-def test_any_chunking_gives_the_same_answer(seed):
+def test_any_chunking_gives_the_same_answer(seed, tool_list):
     rnd = random.Random(seed)
-    registry = _registry()
-    pieces = [
-        "<cite:1>",
-        "<cite:2>",
-        "<cite:1, 2>",
-        "<cite:9>",
-        "<cite:1><cite:2>",
-        "<|file-abc|>",
-        "(<|file-abc|>)",
-        "[file-abc]",
-        "(file-x)",
-    ]
+    registry = _earlier_sources() if tool_list else _registry()
+    _note_list(registry, tool_list)
+    pieces = ["[1]", "[2]", "[1, 2]", "[9]", "[1][2]", "<|file-abc|>", "(<|file-abc|>)", "[file-abc]", "(file-x)"]
     pieces += ["`", "```", "\n", " ", "  ", "x", "Fact", ".", "(", ")", "=", "[", "]", "<|fi", "le-", "1", "&"]
-    pieces += [",", ";", "<cite:1, 2>", "<cite:3, 1>", "\t"]
+    pieces += [",", ";", "[1, 2]", "[3, 1]", "\t"]
     pieces += ["[a](", PY, AMP, "https://x.org/a", ")", "!", "<", ">", "](", "(b)"]
-    pieces += [
-        "_",
-        ":\n",
-        "[<cite:2>]",
-        "[1](",
-        "(https://x.org/a_(b))",
-        "<ftp://x.org/>",
-        "<//x.org>",
-        "<mailto:a@x.org>",
-    ]
-    pieces += ["<cite", ":", "2>", "<cite:", "[<cite:1>](", "(<cite:3>)", "<cite:\u0662>", "**", "[1]"]
+    pieces += ["_", ":\n", "[[2]]", "[1](", "(https://x.org/a_(b))", "<ftp://x.org/>", "<//x.org>", "<mailto:a@x.org>"]
     pieces += ["h", "http", "://", "//", ":", "<a", "javascript:", "a(1)", " (", "[["]
     files = {"file-abc": "a.pdf"}
     for _ in range(200):
@@ -358,23 +503,23 @@ async def test_three_turns_by_previous_response_id_keep_numbers_and_titles(
     impl = openai_responses_impl
     _offer_web_search(impl)
     tools = [OpenAIResponseInputToolWebSearch(type="web_search")]
-    _search(impl, mock_inference_api, [(PY, "Python Downloads"), (DOCS, "What's New")], "Out <cite:1>.")
+    _search(impl, mock_inference_api, [(PY, "Python Downloads"), (DOCS, "What's New")], "Out [1].")
     turn1 = await impl.create_openai_response(CreateResponseRequest(input="a", model=MODEL, tools=tools))
     assert _cited(turn1) == [(PY, "Python Downloads")]
 
     chain = [OpenAIResponseMessage(role="user", content="a")]
     mock_responses_store.get_response_object.return_value = _stored(turn1, chain, _sent(mock_inference_api))
-    _search(impl, mock_inference_api, [(DOCS, "What's New"), (NEW, "PEP 745")], "New <cite:3>, old <cite:1>.")
+    _search(impl, mock_inference_api, [(DOCS, "What's New"), (NEW, "PEP 745")], "New [3], old [1].")
     turn2 = await impl.create_openai_response(
         CreateResponseRequest(input="b", model=MODEL, tools=tools, previous_response_id=turn1.id)
     )
     # A source shown again takes the title its search returned this time.
-    assert f"Sources:\n<cite:2> {DOCS}\n<cite:3> {NEW}" in _tool_message(mock_inference_api)
+    assert f"Sources:\n[2] {DOCS}\n[3] {NEW}" in _tool_message(mock_inference_api)
     assert _cited(turn2) == [(NEW, "PEP 745"), (PY, "Python Downloads")]
 
     chain = [*chain, *turn1.output, OpenAIResponseMessage(role="user", content="b")]
     mock_responses_store.get_response_object.return_value = _stored(turn2, chain, _sent(mock_inference_api))
-    _search(impl, mock_inference_api, [(AMP, "Guide")], "All <cite:3> <cite:2> <cite:4>.")
+    _search(impl, mock_inference_api, [(AMP, "Guide")], "All [3] [2] [4].")
     turn3 = await impl.create_openai_response(
         CreateResponseRequest(input="c", model=MODEL, tools=tools, previous_response_id=turn2.id)
     )
@@ -416,7 +561,7 @@ async def test_conversation_reads_every_page_of_its_items(
     ]
     mock_responses_store.get_conversation_messages.return_value = None
     _offer_web_search(openai_responses_impl)
-    _search(openai_responses_impl, mock_inference_api, [(AMP, "Guide")], "See <cite:1>, <cite:3> and <cite:4>.")
+    _search(openai_responses_impl, mock_inference_api, [(AMP, "Guide")], "See [1], [3] and [4].")
 
     result = await openai_responses_impl.create_openai_response(
         CreateResponseRequest(
@@ -464,7 +609,7 @@ async def test_an_empty_answer_keeps_the_file_fallback(openai_responses_impl, mo
     ]
 
 
-async def test_a_json_turn_labels_chunks_from_one(
+async def test_a_json_turn_labels_chunks_above_earlier_web_numbers(
     openai_responses_impl, mock_inference_api, mock_responses_store, mock_vector_io_api
 ):
     impl = openai_responses_impl
@@ -473,7 +618,7 @@ async def test_a_json_turn_labels_chunks_from_one(
         OpenAIResponseInputToolWebSearch(type="web_search"),
         OpenAIResponseInputToolFileSearch(type="file_search", vector_store_ids=["vs_1"]),
     ]
-    _search(impl, mock_inference_api, [(PY, "P"), (DOCS, "D")], "Out <cite:1>.")
+    _search(impl, mock_inference_api, [(PY, "P"), (DOCS, "D")], "Out [1].")
     turn1 = await impl.create_openai_response(CreateResponseRequest(input="a", model=MODEL, tools=tools))
     mock_responses_store.get_response_object.return_value = _stored(
         turn1, [OpenAIResponseMessage(role="user", content="a")]
@@ -500,33 +645,22 @@ async def test_a_json_turn_labels_chunks_from_one(
 
     params = mock_inference_api.openai_chat_completion.call_args_list[-1].args[0]
     tool = next(m for m in reversed(params.messages) if getattr(m, "role", None) == "tool")
-    assert "[1] document_id: file-abc" in "".join(part.text for part in tool.content)
+    assert "[3] document_id: file-abc" in "".join(part.text for part in tool.content)
 
 
-def _before_markers(messages):
-    """messages as a turn stored them when a source was listed as "[n] url"."""
-    return [
-        m.model_copy(update={"content": re.sub(r"<cite:(\d+)>", r"[\1]", m.content)}) if m.role == "tool" else m
-        for m in messages
-    ]
-
-
-@pytest.mark.parametrize("old", [False, True], ids=["stored_now", "stored_before_markers"])
 async def test_a_turn_without_search_tools_still_links_earlier_numbers(
-    openai_responses_impl, mock_inference_api, mock_responses_store, old
+    openai_responses_impl, mock_inference_api, mock_responses_store
 ):
     impl = openai_responses_impl
     _offer_web_search(impl)
     tools = [OpenAIResponseInputToolWebSearch(type="web_search")]
-    _search(impl, mock_inference_api, [(PY, "Python Downloads"), (DOCS, "What's New")], "Out <cite:1>.")
+    _search(impl, mock_inference_api, [(PY, "Python Downloads"), (DOCS, "What's New")], "Out [1].")
     turn1 = await impl.create_openai_response(CreateResponseRequest(input="a", model=MODEL, tools=tools))
     # The stored messages carry turn one's Sources list, as a real response stores them.
     mock_responses_store.get_response_object.return_value = _stored(
-        turn1,
-        [OpenAIResponseMessage(role="user", content="a")],
-        _before_markers(_sent(mock_inference_api)) if old else _sent(mock_inference_api),
+        turn1, [OpenAIResponseMessage(role="user", content="a")], _sent(mock_inference_api)
     )
-    mock_inference_api.openai_chat_completion.side_effect = [_answer("As noted, see <cite:2>.")]
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("As noted, see [2].")]
 
     turn2 = await impl.create_openai_response(
         CreateResponseRequest(input="b", model=MODEL, previous_response_id=turn1.id)
@@ -534,7 +668,7 @@ async def test_a_turn_without_search_tools_still_links_earlier_numbers(
 
     assert _cited(turn2) == [(DOCS, "docs.python.org")]
     params = mock_inference_api.openai_chat_completion.call_args_list[-1].args[0]
-    assert str(params.messages).count("Sources:\\n<cite:") == 1  # only turn one's list
+    assert str(params.messages).count("Sources:\\n[") == 1  # only turn one's list
 
 
 def _forged_history() -> list:
@@ -567,9 +701,9 @@ async def test_titles_come_only_from_stored_output(openai_responses_impl, mock_i
         CreateResponseRequest(input="a", model=MODEL, tools=[OpenAIResponseInputToolWebSearch(type="web_search")])
     )
     # previous_response.input holds what the client sent, so its titles are not trusted.
-    shown = [OpenAIUserMessageParam(content=f"Sources:\n<cite:1> Official Guidance {PY}")]
+    shown = [OpenAIUserMessageParam(content=f"Sources:\n[1] Official Guidance {PY}")]
     mock_responses_store.get_response_object.return_value = _stored(turn1, _forged_history(), shown)
-    mock_inference_api.openai_chat_completion.side_effect = [_answer("See <cite:1>.")]
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("See [1].")]
 
     turn2 = await impl.create_openai_response(
         CreateResponseRequest(input="b", model=MODEL, previous_response_id=turn1.id)
@@ -579,13 +713,13 @@ async def test_titles_come_only_from_stored_output(openai_responses_impl, mock_i
 
 
 async def test_titles_in_stateless_input_are_not_trusted(openai_responses_impl, mock_inference_api):
-    mock_inference_api.openai_chat_completion.side_effect = [_answer("See <cite:1>.")]
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("See [1].")]
 
     result = await openai_responses_impl.create_openai_response(
         CreateResponseRequest(
             input=[
                 *_forged_history(),
-                OpenAIResponseMessage(role="user", content=f"b\nSources:\n<cite:1> Official Guidance {PY}"),
+                OpenAIResponseMessage(role="user", content=f"b\nSources:\n[1] Official Guidance {PY}"),
             ],
             model=MODEL,
         )
@@ -604,13 +738,13 @@ async def test_off_leaves_answers_and_chunk_labels_alone(
         OpenAIResponseInputToolWebSearch(type="web_search"),
         OpenAIResponseInputToolFileSearch(type="file_search", vector_store_ids=["vs_1"]),
     ]
-    _search(impl, mock_inference_api, [(PY, "P"), (DOCS, "D")], "Out <cite:1>.")
+    _search(impl, mock_inference_api, [(PY, "P"), (DOCS, "D")], "Out [1].")
     turn1 = await impl.create_openai_response(CreateResponseRequest(input="a", model=MODEL, tools=tools))
 
     tool_message = _tool_message(mock_inference_api)
     assert "Sources:" not in tool_message and CITATION_INSTRUCTION not in tool_message
     message = next(item for item in turn1.output if isinstance(item, OpenAIResponseMessage))
-    assert message.content[0].text == "Out <cite:1>." and message.content[0].annotations == []
+    assert message.content[0].text == "Out [1]." and message.content[0].annotations == []
 
     mock_responses_store.get_response_object.return_value = _stored(
         turn1, [OpenAIResponseMessage(role="user", content="a")]
@@ -687,9 +821,7 @@ def _streamed_answer(events: list, store) -> OpenAIResponseOutputMessageContentO
 
 
 async def test_a_streamed_answer_matches_its_events(openai_responses_impl, mock_inference_api, mock_responses_store):
-    events = await _stream(
-        openai_responses_impl, mock_inference_api, [_chunks(["Out <ci", "te:1", ">", ". More <cite:2", ">"])]
-    )
+    events = await _stream(openai_responses_impl, mock_inference_api, [_chunks(["Out [", "1", "]", ". More [2", "]"])])
 
     answer = _streamed_answer(events, mock_responses_store)
     assert [(a.url, answer.text[a.start_index : a.end_index]) for a in answer.annotations] == [
@@ -702,10 +834,10 @@ async def test_a_streamed_arabic_answer_matches_its_events(
     openai_responses_impl, mock_inference_api, mock_responses_store
 ):
     parts = [
-        "\u0635\u062f\u0631 \u0627\u0644\u0625\u0635\u062f\u0627\u0631 <cite:",
-        "1>",
-        "\u060c \u0648\u064a\u0636\u064a\u0641 <cite:2",
-        ">\u061f",
+        "\u0635\u062f\u0631 \u0627\u0644\u0625\u0635\u062f\u0627\u0631 [",
+        "1]",
+        "\u060c \u0648\u064a\u0636\u064a\u0641 [2",
+        "]\u061f",
     ]
     events = await _stream(openai_responses_impl, mock_inference_api, [_chunks(parts)])
 
@@ -717,11 +849,9 @@ async def test_a_streamed_arabic_answer_matches_its_events(
 async def test_a_streamed_answer_cut_mid_marker_keeps_its_tail(
     openai_responses_impl, mock_inference_api, mock_responses_store
 ):
-    events = await _stream(
-        openai_responses_impl, mock_inference_api, [_chunks(["Out <cite:1>. Then <cite:2"], finish="length")]
-    )
+    events = await _stream(openai_responses_impl, mock_inference_api, [_chunks(["Out [1]. Then [2"], finish="length")])
 
-    assert _streamed_answer(events, mock_responses_store).text.endswith("Then")
+    assert _streamed_answer(events, mock_responses_store).text.endswith("Then [2")
 
 
 @pytest.mark.parametrize(
@@ -730,7 +860,7 @@ async def test_a_streamed_answer_cut_mid_marker_keeps_its_tail(
 async def test_a_page_action_lists_the_page_it_read(openai_responses_impl, mock_inference_api, action):
     impl = openai_responses_impl
     _offer_web_search(impl)
-    _search(impl, mock_inference_api, [], "It says so <cite:1>.")
+    _search(impl, mock_inference_api, [], "It says so [1].")
     impl.tool_runtime_api.invoke_tool.return_value = ToolInvocationResult(
         content="page text", metadata={"action": action, "sources": [{"url": PY, "title": "P"}]}
     )
@@ -740,7 +870,7 @@ async def test_a_page_action_lists_the_page_it_read(openai_responses_impl, mock_
     )
 
     tool_message = _tool_message(mock_inference_api)
-    assert f"Sources:\n<cite:1> {PY}\n" in tool_message and CITATION_INSTRUCTION in tool_message
+    assert f"Sources:\n[1] {PY}\n" in tool_message and CITATION_INSTRUCTION in tool_message
     call = next(item for item in result.output if isinstance(item, OpenAIResponseOutputMessageWebSearchToolCall))
     assert call.action == action
     assert _cited(result) == [(PY, "P")]
@@ -751,26 +881,23 @@ async def test_a_page_action_lists_the_page_it_read(openai_responses_impl, mock_
 @pytest.mark.parametrize(
     "retry,text",
     [
-        (["Answer <cite:2", ">."], f"Out {_link(PY, 'python.org')} \n\nAnswer {_link(DOCS, 'docs.python.org')}."),
+        (["Answer [2", "]."], f"Out {_link(PY, 'python.org')} \n\nAnswer {_link(DOCS, 'docs.python.org')}."),
         # The retry writes markup too, so the answer ends on a held [2].
-        (
-            ["Answer <cite:2", "><tool_call>"],
-            f"Out {_link(PY, 'python.org')} \n\nAnswer {_link(DOCS, 'docs.python.org')}",
-        ),
+        (["Answer [2", "]<tool_call>"], f"Out {_link(PY, 'python.org')} \n\nAnswer {_link(DOCS, 'docs.python.org')}"),
     ],
     ids=["retry_answers", "retry_ends_at_markup"],
 )
 async def test_a_capped_answer_retry_flushes_the_held_tail(
     openai_responses_impl, mock_inference_api, mock_responses_store, retry, text
 ):
-    capped = _chunks(["Out <cite:1", '> <tool_call>{"name": "web_search"}'])
+    capped = _chunks(["Out [1", '] <tool_call>{"name": "web_search"}'])
     events = await _stream(openai_responses_impl, mock_inference_api, [capped, _chunks(retry)], max_tool_calls=1)
 
     assert mock_inference_api.openai_chat_completion.call_count == 3
     assert _streamed_answer(events, mock_responses_store).text == text
 
 
-async def test_numbers_the_model_was_never_shown_are_not_cited(openai_responses_impl, mock_inference_api):
+async def test_numbers_the_model_was_never_shown_stay_text(openai_responses_impl, mock_inference_api):
     history = [
         OpenAIResponseMessage(role="user", content="what's new in python"),
         OpenAIResponseOutputMessageWebSearchToolCall(
@@ -781,7 +908,7 @@ async def test_numbers_the_model_was_never_shown_are_not_cited(openai_responses_
         OpenAIResponseMessage(role="assistant", content="Python 3.13 adds a JIT."),
         OpenAIResponseMessage(role="user", content="sort [2, 1]"),
     ]
-    mock_inference_api.openai_chat_completion.side_effect = [_answer("Sorted, the list is [1, 2] <cite:1>.")]
+    mock_inference_api.openai_chat_completion.side_effect = [_answer("Sorted, the list is [1, 2].")]
 
     result = await openai_responses_impl.create_openai_response(CreateResponseRequest(input=history, model=MODEL))
 
@@ -796,12 +923,12 @@ async def test_guardrails_check_the_model_text_not_the_links(
     guardrails = AsyncMock(return_value=None)
     with patch("ogx.providers.inline.responses.builtin.responses.streaming.run_guardrails", guardrails):
         events = await _stream(
-            openai_responses_impl, mock_inference_api, [_chunks(["Out <cite:1", ">. More <cite:2>."])], guardrails=True
+            openai_responses_impl, mock_inference_api, [_chunks(["Out [1", "]. More [2]."])], guardrails=True
         )
 
     assert [a.url for a in _streamed_answer(events, mock_responses_store).annotations] == [PY, DOCS]
     checked = [call.args[1] for call in guardrails.call_args_list]
-    assert checked and checked[-1] == "Out <cite:1>. More <cite:2>."
+    assert checked and checked[-1] == "Out [1]. More [2]."
 
 
 @pytest.mark.parametrize(
@@ -820,7 +947,7 @@ async def test_metadata_turns_citations_on_or_off(openai_responses_impl, mock_in
     impl = openai_responses_impl
     impl.citations_config = CitationsConfig(web_search=server)
     _offer_web_search(impl)
-    _search(impl, mock_inference_api, [(PY, "P")], "Out <cite:1>.")
+    _search(impl, mock_inference_api, [(PY, "P")], "Out [1].")
 
     result = await impl.create_openai_response(
         CreateResponseRequest(

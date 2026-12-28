@@ -930,6 +930,8 @@ class StreamingResponseOrchestrator:
                     ] or None
                     # Request-only nudge: without it some models write the next tool call as text.
                     tools_dropped = len(effective_tools or []) < len(offered_tools)
+                    if effective_tools and "web_search" not in function_names:
+                        effective_tools = [self._without_used_up_web_half(tool) for tool in effective_tools]
                     remaining = [tool.get("function", {}).get("name") for tool in effective_tools or []]
                     if tools_dropped and remaining:
                         # Other tools are still offered, so don't tell the model that all tools are off.
@@ -938,7 +940,9 @@ class StreamingResponseOrchestrator:
                             for name in (tool.get("function", {}).get("name") for tool in offered_tools)
                             if name not in remaining
                         ]
-                        reached_prompt, retry_prompt = _max_tool_calls_prompts(used_up, remaining)
+                        reached_prompt, retry_prompt = _max_tool_calls_prompts(
+                            used_up, [self._name_for_prompt(name, function_names) for name in remaining]
+                        )
                     if tools_dropped:
                         request_messages = [*cited_messages, OpenAIUserMessageParam(content=reached_prompt)]
                     if ((over_cap or tools_dropped) and not effective_tools) or (
@@ -1425,6 +1429,29 @@ class StreamingResponseOrchestrator:
             and not self._is_used_up(name, function_names, over_cap)
             for name in names
         )
+
+    def _without_used_up_web_half(self, tool: Any) -> Any:
+        """web_search as a page reader once its searches are used up, or as a search only once its page reads are.
+        A tool that cannot read pages (no url parameter) is returned as it is, and so is every other tool."""
+        function = tool.get("function", {})
+        parameters = function.get("parameters") or {}
+        properties = parameters.get("properties") or {}
+        if function.get("name") != "web_search" or "web_search" in self.mcp_tool_to_server or "url" not in properties:
+            return tool
+        if self._limit_reached("web_search"):
+            narrowed = {**parameters, "required": ["url"]}
+        elif self._limit_reached("web_page"):
+            properties = {name: schema for name, schema in properties.items() if name != "url"}
+            narrowed = {**parameters, "properties": properties, "required": ["query"]}
+        else:
+            return tool
+        return {**tool, "function": {**function, "parameters": narrowed}}
+
+    def _name_for_prompt(self, name: str, function_names: set[str]) -> str:
+        """A tool as the prompts name it. With only page reads left, naming web_search would invite a search."""
+        if name != "web_search" or name in function_names or name in self.mcp_tool_to_server:
+            return name
+        return "the tool that opens web pages" if self._limit_reached("web_search") else name
 
     def _web_limit_nudge(self, offered: list[str]) -> str | None:
         """Tell the model which half of the shared web_search function is used up while the other half is left.

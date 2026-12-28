@@ -174,7 +174,7 @@ _PLAIN_DOMAIN = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+")
 # What a web marker may not follow, and may not follow across whitespace (a value, as in "x = [1]"). A list
 # [N, M] must also come right after a word and a space, and end its clause, so "[1, 2] as" is text.
 _NOT_BEFORE = frozenset("[,=(")
-_NOT_AFTER_VALUE = frozenset("=:")
+_NOT_AFTER_VALUE = "="
 # Punctuation, in any script, that may follow a citation; the rest would make it a link, a word, a path or a label.
 _NOT_AFTER = frozenset("-'/(]:")
 _MARKDOWN_AFTER = frozenset("*_~<")
@@ -625,10 +625,11 @@ class CitationRewriter:
         # Where the last [N] left as text ends, so "[9][1]" and "x[1][2]" stay text whole.
         self._text_end = -1
         # Whether the output since the last newline is only whitespace, its last two characters, and where the
-        # last inserted link ends in it.
+        # last inserted link and the last one a web marker gave end in it.
         self._line_start = True
         self._tail = ""
         self._link_end = -1
+        self._marker_link_end = -1
         self._last_visible = ""
         self._links = 0
         self._token, self._hold = (_TOKEN, _HOLD) if sources is None else (_TOKEN_LINKS, _HOLD_LINKS)
@@ -682,11 +683,11 @@ class CitationRewriter:
         return "".join(self._out[first_out:]), first_annotation
 
     def _cites(self, match: re.Match[str]) -> bool | None:
-        """Whether a web marker reads as a citation, not a list, interval, index or numbered line. None when it
-        does and sits alone in parentheses, as in "([1])", which then wrap its links."""
+        """Whether a web marker reads as a citation, not a list, interval or index. None when it does and sits
+        alone in parentheses, as in "([1])", which then wrap its links."""
         before = self._buf[match.start() - 1 : match.start()]
         after = self._buf[match.end() : match.end() + 2]  # fewer only at the end of the answer, see _HOLD
-        if self._line_start or (before.isascii() and before.isalnum()):
+        if before.isascii() and before.isalnum():
             return False
         if before == "]" and self._offset + match.start() == self._text_end:
             return False
@@ -694,7 +695,7 @@ class CitationRewriter:
             return None
         if before in _NOT_BEFORE and not (before == "," and self._out_len - 1 == self._link_end):
             return False
-        if self._last_visible in _NOT_AFTER_VALUE:
+        if self._last_visible == _NOT_AFTER_VALUE:
             return False
         if "," in match["numbers"] and not (self._tail[1:] == " " and self._tail[:1].isalnum()):
             return False
@@ -707,14 +708,16 @@ class CitationRewriter:
 
     def _marker(self, match: re.Match[str], start: int) -> int:
         """The text from start and the web marker after it. One that cites only an MCP tool's list items is left
-        out, with the space before it and the parentheses around it. Returns where it ends in _buf."""
+        out, with the space before it and the parentheses around it, unless it may number a line or be a label's
+        value. Returns where it ends in _buf."""
         text = self._buf[start : match.start()]
         wrap = "(" if text.endswith("(") and self._buf[match.end() : match.end() + 1] == ")" else ""
         space = " " if text.removesuffix(wrap).endswith(" ") else ""
         self._emit(text.removesuffix(space + wrap))
         before = self._save()
         self._emit(space + wrap)
-        if self._only_tool_items(match) and (cites := self._cites(match)) is not False:
+        numbers_text = self._line_start or self._last_visible == ":"
+        if not numbers_text and self._only_tool_items(match) and (cites := self._cites(match)) is not False:
             self._restore(before)
             return match.end() + (cites is None)
         self._web(match)
@@ -745,6 +748,7 @@ class CitationRewriter:
             elif k or (self._out and not self._out[-1][-1].isspace()):
                 self._emit(" ")
             self._cite(source, f"[{source.label}]({source.target})" if cites is None else None)
+            self._marker_link_end = self._out_len
 
     def _cite(self, source: WebSource, link: str | None = None) -> None:
         link = link or f"([{source.label}]({source.target}))"
@@ -778,9 +782,15 @@ class CitationRewriter:
             self._emit(f"{match['space'] or ''}{kept}" if kept else "")
             self._emit(trailing)
             return end
+        shown = _shows_text(text, source)
+        if self._marker_link_end == self._out_len and getattr(self.annotations[-1], "url", None) == source.url:
+            # "[1] <url>", as in a list of sources: the link just inserted for the marker is enough.
+            kept = f"({text})" if match["lparen"] else text
+            self._emit(f"{match['space'] or ''}{kept}" if shown else "")
+            self._emit(trailing)
+            return end
         before = self._save()
         self._emit(match["space"] or "")
-        shown = _shows_text(text, source)
         if shown:
             self._emit(text)
         self._chip(source)
@@ -838,6 +848,7 @@ class CitationRewriter:
             self._last_visible,
             self._line_start,
             self._link_end,
+            self._marker_link_end,
             self._links,
             self._text_end,
         )
@@ -852,6 +863,7 @@ class CitationRewriter:
             self._last_visible,
             self._line_start,
             self._link_end,
+            self._marker_link_end,
             self._links,
             self._text_end,
         ) = state

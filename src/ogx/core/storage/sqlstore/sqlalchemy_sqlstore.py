@@ -3,6 +3,7 @@
 #
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
+import json
 import ssl
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, cast
@@ -22,6 +23,7 @@ from sqlalchemy import (
     and_,
     event,
     exists,
+    func,
     inspect,
     or_,
     select,
@@ -29,6 +31,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.asyncio.engine import AsyncEngine
@@ -488,6 +491,47 @@ class SqlAlchemySqlStoreImpl(SqlStore):
                 stmt = stmt.where(clause)
             await session.execute(stmt, data)
             await session.commit()
+
+    async def update_json_fields(
+        self,
+        table: str,
+        column: str,
+        fields: Mapping[str, Any],
+        where: Mapping[str, Any],
+        data: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Set top-level fields of one row's JSON column, and return False if there is no such row.
+
+        Writers of different fields do not undo each other. `data` is written to other columns of the row.
+        """
+        await self._ensure_engine()  # Lazy init in current event loop
+        assert self.async_session is not None  # _ensure_engine guarantees this
+        assert self._engine is not None
+        if not where or not fields:
+            raise ValueError("where and fields are required for update_json_fields")
+
+        table_obj = self.metadata.tables[table]
+        json_column = table_obj.c[column]
+        conditions = [_build_where_expr(table_obj.c[key], value) for key, value in where.items()]
+        async with self.async_session() as session:
+            value: Any
+            if self._engine.dialect.name == "sqlite":
+                # SQLite has no row locks, but sets the fields in the statement itself.
+                arguments = [part for key in fields for part in (f'$."{key}"', func.json(json.dumps(fields[key])))]
+                value = func.json_set(json_column, *arguments)
+            else:
+                # The row stays locked until the commit. The value is merged here and not in SQL, because
+                # Postgres refuses to look inside a json value with an escaped NUL or half a surrogate pair.
+                locked = select(json_column).where(*conditions).with_for_update()
+                row = (await session.execute(locked)).one_or_none()
+                if row is None:
+                    return False
+                value = {**row[0], **fields}
+            result = await session.execute(
+                table_obj.update().where(*conditions).values({**(data or {}), column: value})
+            )
+            await session.commit()
+        return cast(CursorResult[Any], result).rowcount > 0
 
     def _build_delete_statement(
         self,

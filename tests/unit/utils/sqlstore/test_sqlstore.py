@@ -7,10 +7,11 @@
 import sys
 import time
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from sqlalchemy import inspect
+from sqlalchemy import JSON, Column, Integer, String, Table, inspect
+from sqlalchemy.dialects import postgresql
 
 from ogx.core.storage.datatypes import PostgresSqlStoreConfig
 from ogx.core.storage.sqlstore.sqlalchemy_sqlstore import SqlAlchemySqlStoreImpl
@@ -705,3 +706,64 @@ async def test_late_table_creation_after_engine_init():
         assert result.data[0]["value"] == "world"
 
         await store.shutdown()
+
+
+async def test_update_json_fields_leaves_other_fields_and_rows_alone():
+    kept = {
+        "name": 'a "quoted" name\'s : text \u0000',
+        "odd": "\ud83d \\u0000",
+        "none": None,
+        "nested": {"a": {"b": [1, None]}},
+        "number": 1.5,
+    }
+    with TemporaryDirectory() as tmp_dir:
+        store = SqlAlchemySqlStoreImpl(SqliteSqlStoreConfig(db_path=tmp_dir + "/json_fields.db"))
+        await store.create_table(
+            "items",
+            {
+                "id": ColumnDefinition(type=ColumnType.STRING, primary_key=True),
+                "info": ColumnType.JSON,
+                "used_at": ColumnType.INTEGER,
+            },
+        )
+        await store.insert("items", [{"id": "1", "info": {**kept, "tags": {"old": 1}}}, {"id": "2", "info": {"x": 1}}])
+
+        # A field is replaced as a whole, not merged into.
+        fields = {"tags": {"new": True}, "added": [], "cleared": None}
+        assert await store.update_json_fields("items", "info", fields, {"id": "1"}, {"used_at": 7})
+
+        assert await store.fetch_one("items", {"id": "1"}) == {"id": "1", "info": {**kept, **fields}, "used_at": 7}
+        assert await store.fetch_one("items", {"id": "2"}) == {"id": "2", "info": {"x": 1}, "used_at": None}
+        assert not await store.update_json_fields("items", "info", fields, {"id": "gone"})
+        for arguments in (({}, {"id": "1"}), (fields, {})):
+            with pytest.raises(ValueError, match="required"):
+                await store.update_json_fields("items", "info", *arguments)
+        await store.shutdown()
+
+
+async def test_update_json_fields_on_postgres_locks_the_row_and_keeps_any_text():
+    """Postgres must not be asked to look inside the value: it refuses half a surrogate pair."""
+    store = SqlAlchemySqlStoreImpl(PostgresSqlStoreConfig(user="u", password="made-up"))
+    items = Table("items", store.metadata, Column("id", String), Column("info", JSON), Column("used_at", Integer))
+    kept = {"note": "\ud83d", "nul": "\u0000", "text": "\\ud83d"}
+    session = AsyncMock()
+    session.execute.side_effect = [
+        MagicMock(one_or_none=MagicMock(return_value=({**kept, "tags": 0},))),
+        MagicMock(rowcount=1),
+    ]
+    store._ensure_engine = AsyncMock()
+    store._engine = MagicMock(dialect=postgresql.dialect())
+    store.async_session = MagicMock()
+    store.async_session.return_value.__aenter__ = AsyncMock(return_value=session)
+    store.async_session.return_value.__aexit__ = AsyncMock(return_value=False)
+
+    assert await store.update_json_fields("items", "info", {"tags": 1}, {"id": "1"}, {"used_at": 7})
+
+    read, write = (call.args[0].compile(dialect=postgresql.dialect()) for call in session.execute.await_args_list)
+    assert str(read).startswith(f"SELECT {items.name}.info") and str(read).endswith("FOR UPDATE")
+    assert write.params["info"] == {**kept, "tags": 1}
+    assert write.params["used_at"] == 7
+    session.commit.assert_awaited_once()
+
+    session.execute.side_effect = [MagicMock(one_or_none=MagicMock(return_value=None))]
+    assert not await store.update_json_fields("items", "info", {"tags": 1}, {"id": "gone"})

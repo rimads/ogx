@@ -95,6 +95,15 @@ class SqlStore(Protocol):
         where_sql_params: Mapping[str, Any] | None = None,
     ) -> None: ...
 
+    async def update_json_fields(
+        self,
+        table: str,
+        column: str,
+        fields: Mapping[str, Any],
+        where: Mapping[str, Any],
+        data: Mapping[str, Any] | None = None,
+    ) -> bool: ...
+
     async def delete(
         self,
         table: str,

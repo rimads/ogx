@@ -39,6 +39,10 @@ Backends: SQLite (default), PostgreSQL.
 
 Used by: inference store (chat completion logs), conversations, prompts.
 
+`update_json_fields` sets some top-level fields of a row's JSON column and leaves the others as they are, so replicas
+that write different fields of one row do not undo each other. Use it instead of reading, changing and writing back
+the whole value.
+
 ### AuthorizedSqlStore
 
 `authorized_sqlstore.py` wraps a `SqlStore` with two enforcement layers applied to every operation:

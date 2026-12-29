@@ -11,6 +11,8 @@ import pytest
 
 from ogx.core.access_control.datatypes import Action
 from ogx.core.datatypes import TenancyConfig, TenancyMode
+from ogx.core.storage.datatypes import SqliteKVStoreConfig
+from ogx.core.storage.kvstore.sqlite.sqlite import SqliteKVStoreImpl
 from ogx.core.storage.sqlstore.authorized_sqlstore import set_default_tenancy_config
 from ogx.providers.utils.memory.openai_vector_store_mixin import (
     OPENAI_VECTOR_STORES_FILE_BATCHES_PREFIX,
@@ -18,7 +20,6 @@ from ogx.providers.utils.memory.openai_vector_store_mixin import (
     OPENAI_VECTOR_STORES_FILES_PREFIX,
     OPENAI_VECTOR_STORES_PREFIX,
     OPENAI_VECTOR_STORES_SQL_MIGRATION_KEY,
-    TABLE_VECTOR_STORE_FILE_CONTENTS,
     TABLE_VECTOR_STORE_FILES,
     OpenAIVectorStoreMixin,
 )
@@ -185,8 +186,10 @@ class TestOpenAIVectorStoreMixin:
         assert process_request.options == options
         assert isinstance(process_request.chunking_strategy, VectorStoreChunkingStrategyAuto)
 
-    async def test_usage_bytes_reflects_indexed_content(self, mock_inference_api, mock_files_api, mock_kvstore):
+    async def test_usage_bytes_reflects_indexed_content(self, mock_inference_api, mock_files_api, tmp_path):
         """usage_bytes must be computed from the indexed chunks, not left at its 0 default (#6542)."""
+        kvstore = SqliteKVStoreImpl(SqliteKVStoreConfig(db_path=str(tmp_path / "kv.db")))
+        await kvstore.initialize()
         text = "hello world"
         mock_file_processor_api = AsyncMock()
         mock_file_processor_api.process_file.return_value = MagicMock(
@@ -198,7 +201,7 @@ class TestOpenAIVectorStoreMixin:
         mixin = MockVectorStoreMixin(
             inference_api=mock_inference_api,
             files_api=mock_files_api,
-            kvstore=mock_kvstore,
+            kvstore=kvstore,
             file_processor_api=mock_file_processor_api,
         )
         vector_store_id = "test_vector_store"
@@ -714,19 +717,20 @@ class TestMetadataStoreEnforcement:
                 return {"store_data": store_info}
             return None
 
+        rows = {TABLE_VECTOR_STORE_FILES: [{"file_data": file_info}]}
+
         async def _raw_fetch_all(table, **kwargs):
-            if table == TABLE_VECTOR_STORE_FILES:
-                return MagicMock(data=[{"file_data": file_info}])
-            if table == TABLE_VECTOR_STORE_FILE_CONTENTS:
-                return MagicMock(data=[])
-            return MagicMock(data=[])
+            return MagicMock(data=rows.get(table, []))
+
+        async def _delete(table, where):
+            rows.pop(table, None)
 
         metadata_store = MagicMock()
         metadata_store.fetch_one = AsyncMock(side_effect=_fetch_one)
         metadata_store.sql_store = MagicMock()
         metadata_store.sql_store.fetch_all = AsyncMock(side_effect=_raw_fetch_all)
-        metadata_store.delete = AsyncMock()
-        metadata_store.upsert = AsyncMock()
+        metadata_store.sql_store.update_json_fields = AsyncMock(return_value=True)
+        metadata_store.delete = AsyncMock(side_effect=_delete)
 
         mixin = MockVectorStoreMixin(
             inference_api=AsyncMock(),
@@ -740,78 +744,16 @@ class TestMetadataStoreEnforcement:
         assert actions == [Action.DELETE]
         assert mixin.openai_vector_stores["vs_allowed"]["file_ids"] == []
         metadata_store.delete.assert_awaited()
-        metadata_store.upsert.assert_awaited()
-
-    @pytest.mark.parametrize(
-        ("store_usage_bytes", "file_usage_bytes", "expected_usage_bytes"),
-        [
-            pytest.param(150, 100, 50, id="decrements_by_files_usage_bytes"),
-            pytest.param(20, 100, 0, id="clamps_at_zero_when_store_total_is_stale"),
-        ],
-    )
-    async def test_delete_vector_store_file_decrements_usage_bytes(
-        self, store_usage_bytes, file_usage_bytes, expected_usage_bytes
-    ):
-        """Deleting a file must give back its share of the store's usage_bytes, without going
-        negative if the store's total was ever undercounted (#6542, #6550)."""
-        store_info = _make_full_store_info("vs_allowed", "allowed")
-        store_info["file_ids"] = ["file_1"]
-        store_info["usage_bytes"] = store_usage_bytes
-        store_info["file_counts"] = {
-            "total": 1,
-            "completed": 1,
-            "cancelled": 0,
-            "failed": 0,
-            "in_progress": 0,
-        }
-        file_info = {
-            "id": "file_1",
-            "object": "vector_store.file",
-            "usage_bytes": file_usage_bytes,
-            "created_at": 1,
-            "vector_store_id": "vs_allowed",
-            "status": "completed",
-            "chunking_strategy": {"type": "auto"},
-        }
-
-        async def _fetch_one(table, where, action=Action.READ):
-            if action == Action.DELETE:
-                return {"store_data": store_info}
-            return None
-
-        async def _raw_fetch_all(table, **kwargs):
-            if table == TABLE_VECTOR_STORE_FILES:
-                return MagicMock(data=[{"file_data": file_info}])
-            if table == TABLE_VECTOR_STORE_FILE_CONTENTS:
-                return MagicMock(data=[])
-            return MagicMock(data=[])
-
-        metadata_store = MagicMock()
-        metadata_store.fetch_one = AsyncMock(side_effect=_fetch_one)
-        metadata_store.sql_store = MagicMock()
-        metadata_store.sql_store.fetch_all = AsyncMock(side_effect=_raw_fetch_all)
-        metadata_store.delete = AsyncMock()
-        metadata_store.upsert = AsyncMock()
-
-        mixin = MockVectorStoreMixin(
-            inference_api=AsyncMock(),
-            files_api=AsyncMock(),
-            metadata_store=metadata_store,
-        )
-
-        await mixin.openai_delete_vector_store_file("vs_allowed", "file_1")
-
-        # In-memory cache reflects the new total...
-        assert mixin.openai_vector_stores["vs_allowed"]["usage_bytes"] == expected_usage_bytes
-        # ...and so does what was actually persisted, not just the in-memory copy.
-        persisted = metadata_store.upsert.await_args.kwargs["data"]["store_data"]
-        assert persisted["usage_bytes"] == expected_usage_bytes
+        metadata_store.sql_store.update_json_fields.assert_awaited()
 
     async def test_initialize_succeeds_when_policy_and_metadata_store_set(self):
         metadata_store = MagicMock()
         metadata_store.create_table = AsyncMock()
+        metadata_store.create_index = AsyncMock()
+        metadata_store.add_column_if_not_exists = AsyncMock()
         metadata_store.sql_store = AsyncMock()
         metadata_store.sql_store.fetch_all = AsyncMock(return_value=MagicMock(data=[]))
+        metadata_store.sql_store.fetch_one = AsyncMock(return_value=None)
         metadata_store.fetch_all = AsyncMock(return_value=MagicMock(data=[]))
 
         kvstore = AsyncMock()
@@ -827,6 +769,7 @@ class TestMetadataStoreEnforcement:
         mixin._policy = [MagicMock()]
 
         await mixin.initialize_openai_vector_stores()
+        await mixin.shutdown()
 
 
 class TestFileBatchCleanup:
@@ -907,7 +850,7 @@ class TestBeforeCursorPagination:
             for i, file_id in enumerate(file_ids, start=1)
         }
         mixin.openai_vector_stores["vs_1"] = {"id": "vs_1", "file_ids": file_ids}
-        mixin._load_openai_vector_store_file = AsyncMock(side_effect=lambda store_id, file_id: files[file_id])
+        mixin._load_openai_vector_store_files = AsyncMock(return_value=list(files.values()))
 
         previous_page = await mixin.openai_list_files_in_vector_store(
             vector_store_id="vs_1", limit=2, order="desc", before="file_2"

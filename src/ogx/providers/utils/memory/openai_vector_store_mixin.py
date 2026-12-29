@@ -11,6 +11,7 @@ import random
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import AsyncIterator
 from enum import StrEnum
 from typing import Annotated, Any, cast
@@ -91,11 +92,21 @@ from ogx_api.files.models import (
     RetrieveFileRequest,
 )
 from ogx_api.internal.kvstore import KVStore
-from ogx_api.internal.sqlstore import ColumnDefinition, ColumnType
+from ogx_api.internal.sqlstore import ColumnDefinition, ColumnType, DeleteOperation
 
 EMBEDDING_DIMENSION = 768
 
+# A store's use is recorded at most this often, so a busy store does not write on every search.
+# Expiry is in whole days, and anything that enforces it must allow for this much.
+LAST_ACTIVE_RESOLUTION_SECONDS = 3600
+
+# Every server that records uses says so this often. A longer silence than the gap means that none ran,
+# and uses in that time may have been served by servers that do not record them.
+USE_RECORDING_INTERVAL_SECONDS = 30
+USE_RECORDING_GAP_SECONDS = 120
+
 TABLE_VECTOR_STORES = "vector_stores"
+TABLE_VECTOR_STORE_USE = "vector_store_use"
 TABLE_VECTOR_STORE_FILES = "vector_store_files"
 TABLE_VECTOR_STORE_FILE_CONTENTS = "vector_store_file_contents"
 TABLE_VECTOR_STORE_FILE_BATCHES = "vector_store_file_batches"
@@ -171,13 +182,7 @@ class OpenAIVectorStoreMixin(ABC):
         self._last_file_batch_cleanup_time = 0
         self._file_batch_tasks: dict[str, asyncio.Task[None]] = {}
         self._background_tasks: set[asyncio.Task[None]] = set()
-        self._vector_store_locks: dict[str, asyncio.Lock] = {}
-
-    def _get_vector_store_lock(self, vector_store_id: str) -> asyncio.Lock:
-        """Get or create a lock for a specific vector store."""
-        if vector_store_id not in self._vector_store_locks:
-            self._vector_store_locks[vector_store_id] = asyncio.Lock()
-        return self._vector_store_locks[vector_store_id]
+        self._use_recording_task: asyncio.Task[None] | None = None
 
     async def _create_metadata_tables(self) -> None:
         """Create SQL tables for vector store metadata."""
@@ -215,6 +220,26 @@ class OpenAIVectorStoreMixin(ABC):
                 "store_id": ColumnType.STRING,
                 "batch_data": ColumnType.JSON,
                 "expires_at": ColumnType.INTEGER,
+            },
+        )
+        # A column of its own, because a search must not rewrite store_data: it would undo an update
+        # made meanwhile by another replica.
+        await self.metadata_store.add_column_if_not_exists(TABLE_VECTOR_STORES, "last_active_at", ColumnType.INTEGER)
+        # Without these, every look at one store's files reads the files of all stores.
+        await self.metadata_store.create_index(
+            f"idx_{TABLE_VECTOR_STORE_FILES}_store_id", TABLE_VECTOR_STORE_FILES, ["store_id"]
+        )
+        await self.metadata_store.create_index(
+            f"idx_{TABLE_VECTOR_STORE_FILE_CONTENTS}_store_file",
+            TABLE_VECTOR_STORE_FILE_CONTENTS,
+            ["store_id", "file_id", "chunk_index"],
+        )
+        await self.metadata_store.create_table(
+            TABLE_VECTOR_STORE_USE,
+            {
+                "id": ColumnDefinition(type=ColumnType.STRING, primary_key=True),
+                "recorded_since": ColumnType.INTEGER,
+                "recorded_until": ColumnType.INTEGER,
             },
         )
 
@@ -389,9 +414,9 @@ class OpenAIVectorStoreMixin(ABC):
         if self.metadata_store:
             await self.metadata_store.upsert(
                 table=TABLE_VECTOR_STORES,
-                data={"id": store_id, "store_data": store_info},
+                data={"id": store_id, "store_data": store_info, "last_active_at": store_info.get("last_active_at")},
                 conflict_columns=["id"],
-                update_columns=["store_data"],
+                update_columns=["store_data", "last_active_at"],
             )
         else:
             assert self.kvstore
@@ -432,13 +457,77 @@ class OpenAIVectorStoreMixin(ABC):
             }
             await self._save_openai_vector_store(vector_store.identifier, store_info)
 
+    @staticmethod
+    def _vector_store_object(store_info: dict[str, Any]) -> VectorStoreObject:
+        """Return a store as its owner sees it.
+
+        A client that cuts a text in the middle of an emoji leaves half a surrogate pair, which JSON can
+        hold and no response can carry. One such store would fail every list of its owner's stores.
+        """
+        texts = {key: store_info[key] for key in ("name", "metadata") if key in store_info}
+        sendable = json.dumps(texts, ensure_ascii=False).encode("utf-8", "replace")
+        return VectorStoreObject(**{**store_info, **json.loads(sendable)})
+
+    @staticmethod
+    def _store_info_from_row(row: dict[str, Any]) -> dict[str, Any]:
+        """Return a store row's metadata with the latest use recorded for it."""
+        store_info = cast(dict[str, Any], row["store_data"])
+        uses = [at for at in (store_info.get("last_active_at"), row.get("last_active_at")) if at is not None]
+        return {**store_info, "last_active_at": max(uses) if uses else None}
+
+    async def _record_vector_store_use(self, store_info: dict[str, Any]) -> None:
+        """Move a store's last_active_at, which its expires_after counts from."""
+        now = int(time.time())
+        if not self.metadata_store or now - (store_info.get("last_active_at") or 0) < LAST_ACTIVE_RESOLUTION_SECONDS:
+            return
+        try:
+            await self.metadata_store.sql_store.update(
+                table=TABLE_VECTOR_STORES,
+                data={"last_active_at": now},
+                where={"id": store_info["id"]},
+            )
+        except Exception as e:
+            # The caller's own work must not fail for this. The next use tries again.
+            logger.warning(
+                "Failed to record vector store use", vector_store_id=store_info["id"], error_type=type(e).__name__
+            )
+
+    async def _record_that_uses_are_recorded(self) -> None:
+        """Keep since when, without a break, the uses of every store have been recorded.
+
+        last_active_at says when a store was last used only if every use was recorded. A server from
+        before last_active_at moved leaves no trace of the uses it serves, so whoever enforces
+        expires_after must count each store as used at recorded_since at the earliest.
+        """
+        assert self.metadata_store is not None
+        sql_store = self.metadata_store.sql_store
+        now = int(time.time())
+        row = await sql_store.fetch_one(table=TABLE_VECTOR_STORE_USE, where={"id": "current"})
+        if row and now - row["recorded_until"] <= USE_RECORDING_GAP_SECONDS:
+            await sql_store.update(table=TABLE_VECTOR_STORE_USE, data={"recorded_until": now}, where={"id": "current"})
+            return
+        await sql_store.upsert(
+            table=TABLE_VECTOR_STORE_USE,
+            data={"id": "current", "recorded_since": now, "recorded_until": now},
+            conflict_columns=["id"],
+            update_columns=["recorded_since", "recorded_until"],
+        )
+
+    async def _keep_recording_uses(self) -> None:
+        while True:
+            await asyncio.sleep(USE_RECORDING_INTERVAL_SECONDS)
+            try:
+                await self._record_that_uses_are_recorded()
+            except Exception as e:
+                logger.warning("Failed to record that vector store uses are recorded", error_type=type(e).__name__)
+
     async def _load_openai_vector_stores(self) -> dict[str, dict[str, Any]]:
         """Load all vector store metadata from persistent storage."""
         if self.metadata_store:
             stores: dict[str, dict[str, Any]] = {}
             rows = await self._fetch_all_metadata_rows_unfiltered(table=TABLE_VECTOR_STORES)
             for row in rows:
-                info = row["store_data"]
+                info = self._store_info_from_row(row)
                 stores[info["id"]] = info
             return stores
         else:
@@ -466,7 +555,7 @@ class OpenAIVectorStoreMixin(ABC):
             )
             if not row:
                 raise VectorStoreNotFoundError(vector_store_id)
-            store_info = cast(dict[str, Any], row["store_data"])
+            store_info = self._store_info_from_row(row)
             self.openai_vector_stores[vector_store_id] = store_info
             return store_info
 
@@ -477,26 +566,34 @@ class OpenAIVectorStoreMixin(ABC):
     async def _list_authorized_openai_vector_stores(self) -> list[dict[str, Any]]:
         if self.metadata_store:
             rows = await self.metadata_store.fetch_all(table=TABLE_VECTOR_STORES)
-            stores = [row["store_data"] for row in rows.data]
+            stores = [self._store_info_from_row(row) for row in rows.data]
             for store_info in stores:
                 self.openai_vector_stores[store_info["id"]] = store_info
             return stores
 
         return list(self.openai_vector_stores.values())
 
-    async def _update_openai_vector_store(self, store_id: str, store_info: dict[str, Any]) -> None:
-        """Update vector store metadata in persistent storage."""
+    async def _update_openai_vector_store(
+        self, store_id: str, fields: dict[str, Any], columns: dict[str, Any] | None = None
+    ) -> bool:
+        """Set fields of a store's metadata, leaving its others alone, and return False if the store is gone.
+
+        A store's owner and the servers that attach its files write different fields, at any moment.
+        """
         if self.metadata_store:
-            await self.metadata_store.update(
-                table=TABLE_VECTOR_STORES,
-                data={"store_data": store_info},
-                where={"id": store_id},
+            found = await self.metadata_store.sql_store.update_json_fields(
+                table=TABLE_VECTOR_STORES, column="store_data", fields=fields, where={"id": store_id}, data=columns
             )
         else:
+            found = store_id in self.openai_vector_stores
+        if not found:
+            return False
+        store_info = {**self.openai_vector_stores.get(store_id, {}), **fields}
+        if not self.metadata_store:
             assert self.kvstore
-            key = f"{OPENAI_VECTOR_STORES_PREFIX}{store_id}"
-            await self.kvstore.set(key=key, value=json.dumps(store_info))
+            await self.kvstore.set(key=f"{OPENAI_VECTOR_STORES_PREFIX}{store_id}", value=json.dumps(store_info))
         self.openai_vector_stores[store_id] = store_info
+        return True
 
     async def _delete_openai_vector_store_from_storage(self, store_id: str) -> None:
         """Delete vector store metadata from persistent storage."""
@@ -557,6 +654,66 @@ class OpenAIVectorStoreMixin(ABC):
             key = f"{OPENAI_VECTOR_STORES_FILES_PREFIX}{store_id}:{file_id}"
             stored_data = await self.kvstore.get(key)
             return json.loads(stored_data) if stored_data else {}
+
+    async def _load_openai_vector_store_files(self, store_id: str) -> list[dict[str, Any]]:
+        """Load the metadata of every file attached to a vector store from persistent storage."""
+        if self.metadata_store:
+            rows = await self._fetch_all_metadata_rows_unfiltered(
+                table=TABLE_VECTOR_STORE_FILES, where={"store_id": store_id}, order_by=[("id", "asc")]
+            )
+            return [row["file_data"] for row in rows]
+        assert self.kvstore
+        prefix = f"{OPENAI_VECTOR_STORES_FILES_PREFIX}{store_id}:"
+        return [json.loads(item) for item in await self.kvstore.values_in_range(prefix, f"{prefix}\xff")]
+
+    async def _save_file_list(self, store_id: str) -> bool:
+        """Write a store's file list and totals from its file rows, and return False if the store is gone.
+
+        The rows are the record of which files a store holds. The list is a copy for the totals and for
+        servers from before, which read nothing else and may share the storage during an upgrade.
+        """
+        files = await self._load_openai_vector_store_files(store_id)
+        while True:
+            statuses = Counter(file["status"] for file in files)
+            counts = VectorStoreFileCounts(
+                cancelled=statuses["cancelled"],
+                completed=statuses["completed"],
+                failed=statuses["failed"],
+                in_progress=statuses["in_progress"],
+                total=len(files),
+            )
+            fields = {
+                "file_ids": [file["id"] for file in files],
+                "file_counts": counts.model_dump(),
+                "usage_bytes": sum(file.get("usage_bytes") or 0 for file in files),
+            }
+            if not await self._update_openai_vector_store(store_id, fields):
+                return False
+
+            # Another replica may have changed the rows since they were read. Whichever writes last
+            # reads them once more after that, so the list ends up right.
+            written, files = files, await self._load_openai_vector_store_files(store_id)
+            if files == written:
+                return True
+
+    async def _delete_vector_store_contents(self, store_id: str) -> None:
+        """Delete all that a store holds: its file rows, their text, and the underlying vector DB."""
+        if self.metadata_store:
+            await self.metadata_store.sql_store.delete_many(
+                [
+                    DeleteOperation(table=TABLE_VECTOR_STORE_FILE_CONTENTS, where={"store_id": store_id}),
+                    DeleteOperation(table=TABLE_VECTOR_STORE_FILES, where={"store_id": store_id}),
+                ]
+            )
+        else:
+            for file in await self._load_openai_vector_store_files(store_id):
+                await self._delete_openai_vector_store_file_from_storage(store_id, file["id"])
+        try:
+            await self.unregister_vector_store(store_id)
+        except Exception:
+            # The store stays, and its list must not name files that are gone.
+            await self._save_file_list(store_id)
+            raise
 
     async def _load_openai_vector_store_file_contents(self, store_id: str, file_id: str) -> list[dict[str, Any]]:
         """Load vector store file contents from persistent storage."""
@@ -798,9 +955,21 @@ class OpenAIVectorStoreMixin(ABC):
                 "policies are configured. Configure storage.stores.vector_stores in your server config."
             )
         if self.metadata_store:
-            await self._create_metadata_tables()
+            for tries_left in (3, 2, 1, 0):
+                try:
+                    await self._create_metadata_tables()
+                    break
+                except Exception:
+                    # Servers that start together can make the same table or index at once, and one
+                    # fails. What it lost to is there the next time.
+                    if not tries_left:
+                        raise
+                    await asyncio.sleep(random.random())
             if self.kvstore:
                 await self._migrate_kvstore_to_sql()
+            # Before any use is served, so none falls between two servers unseen.
+            await self._record_that_uses_are_recorded()
+            self._use_recording_task = asyncio.create_task(self._keep_recording_uses())
         self.openai_vector_stores = await self._load_openai_vector_stores()
         self.openai_file_batches = await self._load_openai_vector_store_file_batches()
         self._file_batch_tasks = {}
@@ -810,6 +979,10 @@ class OpenAIVectorStoreMixin(ABC):
 
     async def shutdown(self) -> None:
         """Clean up mixin resources including background tasks."""
+        if self._use_recording_task:
+            self._use_recording_task.cancel()
+            await asyncio.gather(self._use_recording_task, return_exceptions=True)
+            self._use_recording_task = None
         # Cancel any running file batch tasks gracefully
         tasks_to_cancel = list(self._file_batch_tasks.items())
         for _, task in tasks_to_cancel:
@@ -985,7 +1158,7 @@ class OpenAIVectorStoreMixin(ABC):
 
         # Get the updated store info and return it
         store_info = self.openai_vector_stores[vector_store_id]
-        return VectorStoreObject.model_validate(store_info)
+        return self._vector_store_object(store_info)
 
     async def openai_list_vector_stores(
         self,
@@ -1024,7 +1197,7 @@ class OpenAIVectorStoreMixin(ABC):
         # so keep the items closest to the cursor rather than the head of the list.
         limited_stores = all_stores[-limit:] if before_found else all_stores[:limit]
         # Convert to VectorStoreObject instances
-        data = [VectorStoreObject(**store) for store in limited_stores]
+        data = [self._vector_store_object(store) for store in limited_stores]
 
         # Determine pagination info
         has_more = len(all_stores) > limit
@@ -1044,7 +1217,7 @@ class OpenAIVectorStoreMixin(ABC):
     ) -> VectorStoreObject:
         """Retrieves a vector store."""
         store_info = await self._get_authorized_openai_vector_store(vector_store_id)
-        return VectorStoreObject(**store_info)
+        return self._vector_store_object(store_info)
 
     async def openai_update_vector_store(
         self,
@@ -1052,30 +1225,29 @@ class OpenAIVectorStoreMixin(ABC):
         request: OpenAIUpdateVectorStoreRequest,
     ) -> VectorStoreObject:
         """Modifies a vector store."""
-        store_info = (await self._get_authorized_openai_vector_store(vector_store_id, Action.UPDATE)).copy()
+        await self._get_authorized_openai_vector_store(vector_store_id, Action.UPDATE)
 
         # Update fields if provided
+        fields: dict[str, Any] = {}
         if request.name is not None:
-            store_info["name"] = request.name
+            fields["name"] = request.name
         if request.expires_after is not None:
-            store_info["expires_after"] = (
+            fields["expires_after"] = (
                 request.expires_after.model_dump()
                 if hasattr(request.expires_after, "model_dump")
                 else request.expires_after
             )
         if request.metadata is not None:
-            store_info["metadata"] = request.metadata
+            fields["metadata"] = request.metadata
 
         # Update last_active_at
-        store_info["last_active_at"] = int(time.time())
+        fields["last_active_at"] = now = int(time.time())
 
-        # Save to persistent storage (provider-specific)
-        await self._update_openai_vector_store(vector_store_id, store_info)
+        # Save to persistent storage and the in-memory cache
+        if not await self._update_openai_vector_store(vector_store_id, fields, {"last_active_at": now}):
+            raise VectorStoreNotFoundError(vector_store_id)
 
-        # Update in-memory cache
-        self.openai_vector_stores[vector_store_id] = store_info
-
-        return VectorStoreObject(**store_info)
+        return self._vector_store_object(self.openai_vector_stores[vector_store_id])
 
     async def openai_delete_vector_store(
         self,
@@ -1084,17 +1256,11 @@ class OpenAIVectorStoreMixin(ABC):
         """Delete a vector store."""
         await self._get_authorized_openai_vector_store(vector_store_id, Action.DELETE)
 
-        # Delete from persistent storage (provider-specific)
+        # The contents go first and a failure reaches the caller, so the store is there to be deleted again.
+        await self._delete_vector_store_contents(vector_store_id)
         await self._delete_openai_vector_store_from_storage(vector_store_id)
-
-        # Delete from in-memory cache
-        self.openai_vector_stores.pop(vector_store_id, None)
-
-        # Also delete the underlying vector DB
-        try:
-            await self.unregister_vector_store(vector_store_id)
-        except Exception as e:
-            logger.warning("Failed to delete underlying vector DB", vector_store_id=vector_store_id, error=str(e))
+        # Once more, for a file whose attach ended in between. A later one finds the store gone.
+        await self._delete_vector_store_contents(vector_store_id)
 
         return VectorStoreDeleteResponse(
             id=vector_store_id,
@@ -1118,7 +1284,8 @@ class OpenAIVectorStoreMixin(ABC):
         if request.search_mode not in valid_modes:
             raise ValueError(f"search_mode must be one of {valid_modes}, got {request.search_mode}")
 
-        await self._get_authorized_openai_vector_store(vector_store_id)
+        store_info = await self._get_authorized_openai_vector_store(vector_store_id)
+        await self._record_vector_store_use(store_info)
 
         search_mode = request.search_mode
         if request.ranking_options is not None and request.ranking_options.hybrid_search is not None:
@@ -1318,12 +1485,13 @@ class OpenAIVectorStoreMixin(ABC):
         file_id = request.file_id
         # Check if file is already attached to this vector store
         store_info = await self._get_authorized_openai_vector_store(vector_store_id, Action.UPDATE)
-        if file_id in store_info["file_ids"]:
+        await self._record_vector_store_use(store_info)
+        file_info = await self._load_openai_vector_store_file(vector_store_id, file_id)
+        if file_info:
             logger.warning(
                 "File is already attached to vector store, skipping", file_id=file_id, vector_store_id=vector_store_id
             )
             # Return existing file object
-            file_info = await self._load_openai_vector_store_file(vector_store_id, file_id)
             return VectorStoreFileObject(**file_info)
 
         attributes = request.attributes or {}
@@ -1364,7 +1532,6 @@ class OpenAIVectorStoreMixin(ABC):
             file_response = await self.files_api.openai_retrieve_file(RetrieveFileRequest(file_id=file_id))
 
             # Get embedding model info from vector store metadata
-            store_info = self.openai_vector_stores[vector_store_id]
             embedding_model = store_info["metadata"].get("embedding_model")
             embedding_dimension = store_info["metadata"].get("embedding_dimension")
 
@@ -1501,22 +1668,10 @@ class OpenAIVectorStoreMixin(ABC):
         dict_chunks = [c.model_dump() for c in embedded_chunks]
         await self._save_openai_vector_store_file(vector_store_id, file_id, file_info, dict_chunks)
 
-        # Update file_ids and file_counts in vector store metadata
-        # Use lock to prevent race condition when multiple files are attached concurrently
-        async with self._get_vector_store_lock(vector_store_id):
-            store_info = self.openai_vector_stores[vector_store_id].copy()
-            # Deep copy file_counts to avoid mutating shared dict
-            store_info["file_counts"] = store_info["file_counts"].copy()
-            store_info["file_ids"] = store_info["file_ids"].copy()
-            store_info["file_ids"].append(file_id)
-            store_info["file_counts"]["total"] += 1
-            store_info["file_counts"][vector_store_file_object.status] += 1
-            store_info["usage_bytes"] = store_info.get("usage_bytes", 0) + vector_store_file_object.usage_bytes
-
-            # Save updated vector store to persistent storage
-            await self._save_openai_vector_store(vector_store_id, store_info)
-
-            self.openai_vector_stores[vector_store_id] = store_info
+        if not await self._save_file_list(vector_store_id):
+            # The store was deleted while its file was processed.
+            await self._delete_vector_store_contents(vector_store_id)
+            vector_store_file_object.status = "cancelled"
 
         return vector_store_file_object
 
@@ -1533,11 +1688,10 @@ class OpenAIVectorStoreMixin(ABC):
         limit = min(limit or 20, MAX_PAGINATION_LIMIT)
         order = order or "desc"
 
-        store_info = await self._get_authorized_openai_vector_store(vector_store_id)
+        await self._get_authorized_openai_vector_store(vector_store_id)
 
         file_objects: list[VectorStoreFileObject] = []
-        for file_id in store_info["file_ids"]:
-            file_info = await self._load_openai_vector_store_file(vector_store_id, file_id)
+        for file_info in await self._load_openai_vector_store_files(vector_store_id):
             file_object = VectorStoreFileObject(**file_info)
             if filter and file_object.status != filter:
                 continue
@@ -1584,11 +1738,11 @@ class OpenAIVectorStoreMixin(ABC):
         file_id: str,
     ) -> VectorStoreFileObject:
         """Retrieves a vector store file."""
-        store_info = await self._get_authorized_openai_vector_store(vector_store_id)
-        if file_id not in store_info["file_ids"]:
+        await self._get_authorized_openai_vector_store(vector_store_id)
+        file_info = await self._load_openai_vector_store_file(vector_store_id, file_id)
+        if not file_info:
             raise ValueError(f"File {file_id} not found in vector store {vector_store_id}")
 
-        file_info = await self._load_openai_vector_store_file(vector_store_id, file_id)
         return VectorStoreFileObject(**file_info)
 
     async def openai_retrieve_vector_store_file_contents(
@@ -1625,11 +1779,11 @@ class OpenAIVectorStoreMixin(ABC):
         request: OpenAIUpdateVectorStoreFileRequest,
     ) -> VectorStoreFileObject:
         """Updates a vector store file."""
-        store_info = await self._get_authorized_openai_vector_store(vector_store_id, Action.UPDATE)
-        if file_id not in store_info["file_ids"]:
+        await self._get_authorized_openai_vector_store(vector_store_id, Action.UPDATE)
+        file_info = await self._load_openai_vector_store_file(vector_store_id, file_id)
+        if not file_info:
             raise ValueError(f"File {file_id} not found in vector store {vector_store_id}")
 
-        file_info = await self._load_openai_vector_store_file(vector_store_id, file_id)
         file_info["attributes"] = request.attributes
         await self._update_openai_vector_store_file(vector_store_id, file_id, file_info)
         return VectorStoreFileObject(**file_info)
@@ -1640,12 +1794,9 @@ class OpenAIVectorStoreMixin(ABC):
         file_id: str,
     ) -> VectorStoreFileDeleteResponse:
         """Deletes a vector store file."""
-        store_info = (await self._get_authorized_openai_vector_store(vector_store_id, Action.DELETE)).copy()
-        if file_id not in store_info["file_ids"]:
+        await self._get_authorized_openai_vector_store(vector_store_id, Action.DELETE)
+        if not await self._load_openai_vector_store_file(vector_store_id, file_id):
             raise ValueError(f"File {file_id} not found in vector store {vector_store_id}")
-
-        file_info = await self._load_openai_vector_store_file(vector_store_id, file_id)
-        file = VectorStoreFileObject(**file_info)
 
         dict_chunks = await self._load_openai_vector_store_file_contents(vector_store_id, file_id)
         chunks = [Chunk.model_validate(c) for c in dict_chunks]
@@ -1672,22 +1823,7 @@ class OpenAIVectorStoreMixin(ABC):
 
         await self._delete_openai_vector_store_file_from_storage(vector_store_id, file_id)
 
-        # Update file_ids, file_counts, and usage_bytes in vector store metadata.
-        # Use lock to prevent a lost update racing with a concurrent attach/delete
-        # (mirrors the locking in openai_attach_file_to_vector_store).
-        async with self._get_vector_store_lock(vector_store_id):
-            store_info = self.openai_vector_stores[vector_store_id].copy()
-            # Deep copy file_counts and file_ids to avoid mutating shared collections
-            store_info["file_counts"] = store_info["file_counts"].copy()
-            store_info["file_ids"] = store_info["file_ids"].copy()
-            store_info["file_ids"].remove(file_id)
-            store_info["file_counts"][file.status] -= 1
-            store_info["file_counts"]["total"] -= 1
-            store_info["usage_bytes"] = max(0, store_info.get("usage_bytes", 0) - file.usage_bytes)
-            self.openai_vector_stores[vector_store_id] = store_info
-
-            # Save updated vector store to persistent storage
-            await self._save_openai_vector_store(vector_store_id, store_info)
+        await self._save_file_list(vector_store_id)
 
         return VectorStoreFileDeleteResponse(
             id=file_id,

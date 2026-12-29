@@ -28,6 +28,7 @@ from ogx.providers.utils.inference.prompt_adapter import (
     interleaved_content_as_str,
 )
 from ogx.providers.utils.memory.vector_store import (
+    VectorStoreWithIndex,
     content_from_data_and_mime_type,
     validate_tiktoken_encoding,
 )
@@ -104,6 +105,9 @@ LAST_ACTIVE_RESOLUTION_SECONDS = 3600
 # and uses in that time may have been served by servers that do not record them.
 USE_RECORDING_INTERVAL_SECONDS = 30
 USE_RECORDING_GAP_SECONDS = 120
+
+# What a store's metadata says about its registration, next to the owner's own fields.
+REGISTERED_METADATA_KEYS = ("provider_id", "provider_vector_store_id", "embedding_model", "embedding_dimension")
 
 TABLE_VECTOR_STORES = "vector_stores"
 TABLE_VECTOR_STORE_USE = "vector_store_use"
@@ -448,14 +452,31 @@ class OpenAIVectorStoreMixin(ABC):
                 "last_active_at": int(time.time()),
                 "file_ids": [],
                 "chunking_strategy": None,
-                "metadata": {
-                    "provider_id": vector_store.provider_id,
-                    "provider_vector_store_id": vector_store.provider_resource_id,
-                    "embedding_model": vector_store.embedding_model,
-                    "embedding_dimension": str(vector_store.embedding_dimension),
-                },
+                "metadata": self._registered_metadata(vector_store),
             }
             await self._save_openai_vector_store(vector_store.identifier, store_info)
+
+    @staticmethod
+    def _registered_metadata(vector_store: VectorStore) -> dict[str, Any]:
+        """Return the fields of REGISTERED_METADATA_KEYS, which are not the owner's to change."""
+        return {
+            "provider_id": vector_store.provider_id,
+            "provider_vector_store_id": vector_store.provider_resource_id,
+            "embedding_model": vector_store.embedding_model,
+            "embedding_dimension": str(vector_store.embedding_dimension),
+        }
+
+    async def _load_registered_metadata(self, store_id: str, store_info: dict[str, Any]) -> dict[str, Any]:
+        """Return a store's registered metadata, read from its registration.
+
+        Changing a store's metadata used to replace the copy kept there, so in older stores it can be
+        missing or wrong.
+        """
+        index = await self._get_and_cache_vector_store_index(store_id)
+        if index is not None:
+            return self._registered_metadata(index.vector_store)
+        metadata = store_info.get("metadata") or {}
+        return {key: metadata[key] for key in REGISTERED_METADATA_KEYS if key in metadata}
 
     @staticmethod
     def _vector_store_object(store_info: dict[str, Any]) -> VectorStoreObject:
@@ -1019,6 +1040,10 @@ class OpenAIVectorStoreMixin(ABC):
         """Unregister a vector database (provider-specific implementation)."""
         pass
 
+    async def _get_and_cache_vector_store_index(self, vector_store_id: str) -> VectorStoreWithIndex | None:
+        """Return a store's index with its registration, or None from a provider that has no such lookup."""
+        return None
+
     @abstractmethod
     async def insert_chunks(
         self,
@@ -1225,7 +1250,7 @@ class OpenAIVectorStoreMixin(ABC):
         request: OpenAIUpdateVectorStoreRequest,
     ) -> VectorStoreObject:
         """Modifies a vector store."""
-        await self._get_authorized_openai_vector_store(vector_store_id, Action.UPDATE)
+        store_info = await self._get_authorized_openai_vector_store(vector_store_id, Action.UPDATE)
 
         # Update fields if provided
         fields: dict[str, Any] = {}
@@ -1238,7 +1263,10 @@ class OpenAIVectorStoreMixin(ABC):
                 else request.expires_after
             )
         if request.metadata is not None:
-            fields["metadata"] = request.metadata
+            fields["metadata"] = {
+                **request.metadata,
+                **await self._load_registered_metadata(vector_store_id, store_info),
+            }
 
         # Update last_active_at
         fields["last_active_at"] = now = int(time.time())
@@ -1531,9 +1559,9 @@ class OpenAIVectorStoreMixin(ABC):
         try:
             file_response = await self.files_api.openai_retrieve_file(RetrieveFileRequest(file_id=file_id))
 
-            # Get embedding model info from vector store metadata
-            embedding_model = store_info["metadata"].get("embedding_model")
-            embedding_dimension = store_info["metadata"].get("embedding_dimension")
+            registered = await self._load_registered_metadata(vector_store_id, store_info)
+            embedding_model = registered.get("embedding_model")
+            embedding_dimension = registered.get("embedding_dimension")
 
             chunk_attributes = attributes.copy()
             chunk_attributes["filename"] = file_response.filename

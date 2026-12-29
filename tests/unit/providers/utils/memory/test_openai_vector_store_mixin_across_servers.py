@@ -37,6 +37,9 @@ from ogx_api import (
 from ogx_api.vector_io.models import Chunk, ChunkMetadata, OpenAIAttachFileRequest, VectorStoreExpirationAfter
 from tests.unit.providers.utils.memory.test_openai_vector_store_mixin import MockVectorStoreMixin
 
+# What a store made by _create_store says about its registration, next to its owner's metadata.
+REGISTERED_METADATA = {"provider_id": "test", "embedding_model": "test-model", "embedding_dimension": "2"}
+
 
 class TestStoresAcrossServers:
     """Two mixins share one metadata store but keep their own in-memory state, as server replicas do."""
@@ -545,7 +548,8 @@ class TestStoresAcrossServers:
 
         for worker in workers:
             store = await worker.openai_retrieve_vector_store(store_id)
-            assert (store.name, store.expires_after.days, store.metadata) == ("renamed", 30, {"kept": "yes"})
+            assert (store.name, store.expires_after.days) == ("renamed", 30)
+            assert store.metadata == {"kept": "yes", **REGISTERED_METADATA}
             assert store.file_counts.total == (2 if change == "attach" else 0)
 
     async def test_owners_change_keeps_the_file_list_written_meanwhile(self, workers, metadata_store):
@@ -563,6 +567,15 @@ class TestStoresAcrossServers:
 
         stored = await self._stored(metadata_store, store_id)
         assert (stored["name"], stored["file_ids"], stored["file_counts"]["total"]) == ("renamed", ["file-1"], 1)
+
+    async def test_metadata_is_replaced_but_not_how_the_store_was_registered(self, workers):
+        """These workers have no lookup of a registration, so it is known from the record alone."""
+        a, b = workers
+        store_id = await self._create_store(a)
+
+        for metadata in ({"team": "a", "left_out_next": "1"}, {"team": "b"}, {}):
+            await a.openai_update_vector_store(store_id, OpenAIUpdateVectorStoreRequest(metadata=metadata))
+            assert (await b.openai_retrieve_vector_store(store_id)).metadata == {**metadata, **REGISTERED_METADATA}
 
     async def test_changing_a_store_deleted_meanwhile_is_not_found(self, workers, metadata_store):
         a, b = workers
@@ -622,7 +635,7 @@ class TestStoresAcrossServers:
         await b.openai_delete_vector_store_file(store_id, "file-1")
 
         # What the owner wrote is kept as it is, and what is sent back can be sent.
-        assert (await self._stored(metadata_store, store_id))["metadata"] == metadata
+        assert (await self._stored(metadata_store, store_id))["metadata"] == {**metadata, **REGISTERED_METADATA}
         for store in (
             await a.openai_retrieve_vector_store(store_id),
             (await b.openai_list_vector_stores()).data[0],

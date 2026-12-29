@@ -50,6 +50,8 @@ from ogx.core.utils.config import redact_sensitive_fields
 from ogx.core.utils.config_dirs import migrate_legacy_config_dir
 from ogx.core.utils.config_resolution import resolve_config_or_distro
 from ogx.log import LoggingConfig, get_logger, parse_yaml_config, setup_logging
+from ogx.telemetry.server_errors import log_server_error
+from ogx.telemetry.span_scrub import install_span_scrubber
 from ogx_api import Api, ConflictError, ResourceNotFoundError
 from ogx_api.common.errors import OGXError, OpenAIErrorResponse
 
@@ -114,8 +116,9 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
     Returns:
         A JSONResponse with the appropriate HTTP status code and error message.
     """
-    traceback.print_exception(type(exc), exc, exc.__traceback__)
     http_exc = translate_exception(exc)
+    if http_exc.status_code >= 500:
+        log_server_error("Unhandled exception", exc, route=getattr(request.scope.get("route"), "path", None))
 
     # Interactions API uses the Google error envelope for all errors,
     # including request validation errors that are caught before the
@@ -180,6 +183,20 @@ async def lifespan(app: StackApp) -> AsyncIterator[None]:
     Args:
         app: The StackApp instance.
     """
+    try:
+        await _start(app)
+    except Exception as e:
+        # uvicorn reports this too, but not when the "server" category is silenced.
+        log_server_error("Failed to start the server", e)
+        raise
+
+    yield
+    logger.info("Shutting down")
+    await app.stack.shutdown()
+
+
+async def _start(app: StackApp) -> None:
+    """Initialize the stack, register its routers and start the background tasks."""
     server_version = parse_version("ogx")
 
     logger.info("Starting up OGX server", version=server_version)
@@ -220,10 +237,6 @@ async def lifespan(app: StackApp) -> AsyncIterator[None]:
 
     # Start the registry refresh background task
     app.stack.create_registry_refresh_task()
-
-    yield
-    logger.info("Shutting down")
-    await app.stack.shutdown()
 
 
 async def _send_error_response(send: Send, status: int, message: str) -> None:
@@ -508,6 +521,7 @@ def create_app() -> StackApp:
         config = parse_and_maybe_upgrade_config(config_contents)
 
     _log_run_config(run_config=config)
+    install_span_scrubber()
 
     app = StackApp(
         lifespan=lifespan,

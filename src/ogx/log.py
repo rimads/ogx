@@ -113,6 +113,9 @@ CATEGORIES = [
     "interactions",
     # One line per Responses call, so a deployment can keep it while silencing the rest.
     "responses_summary",
+    # One line per server error, with no request values, so a deployment can keep it while
+    # silencing the rest.
+    "server_errors",
 ]
 UNCATEGORIZED = "uncategorized"
 
@@ -417,6 +420,8 @@ def setup_logging(category_levels: dict[str, int] | None = None, log_file: str |
                 record.category = "server"
             return True
 
+    server_level = category_levels.get("server", DEFAULT_LOG_LEVEL)
+
     # Determine the root logger's level (default to WARNING if not specified)
     root_level = category_levels.get("root", logging.WARNING)
 
@@ -518,22 +523,23 @@ def setup_logging(category_levels: dict[str, int] | None = None, log_file: str |
                 }
                 for category in CATEGORIES
             },
-            # Explicitly configure uvicorn loggers to preserve their INFO level
+            # uvicorn logs under the "server" category, so OGX_LOGGING governs it too; the access
+            # log carries each request's query string and client IP.
             "uvicorn": {
                 "handlers": list(handlers.keys()),
-                "level": logging.INFO,
+                "level": server_level,
                 "propagate": False,
                 "filters": ["uvicorn_category_filter"],
             },
             "uvicorn.error": {
                 "handlers": list(handlers.keys()),
-                "level": logging.INFO,
+                "level": server_level,
                 "propagate": False,
                 "filters": ["uvicorn_category_filter"],
             },
             "uvicorn.access": {
                 "handlers": list(handlers.keys()),
-                "level": logging.INFO,
+                "level": server_level,
                 "propagate": False,
                 "filters": ["uvicorn_category_filter"],
             },

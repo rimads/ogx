@@ -58,6 +58,20 @@ global `MeterProvider` and manages OTLP export; in that case the scrape reader i
 the existing provider instead of installing a competing one, so ogx metrics still reach the
 scrape endpoint.
 
+### Request Values in Logs and Spans
+
+Logs and spans often leave the deployment, so they carry no request values:
+
+- A client error (4xx) logs nothing. An unexpected server error logs one line, with the
+  route and the exceptions' types and frames but not their messages, which can quote the
+  request. So does one that ends a response stream or the start-up. An error that a route
+  answers itself with a 5xx, such as a provider's, logs nothing: its span is marked failed.
+- That line has its own logging category, `server_errors`: with
+  `OGX_LOGGING=all=critical,server_errors=error` it is the only thing logged. uvicorn's loggers,
+  its access log included, follow the `server` category.
+- `ogx.telemetry.span_scrub` drops query strings and exception messages from spans. Exception
+  events are the SDK's: `OTEL_SPAN_EVENT_COUNT_LIMIT=0` turns them off.
+
 ### Tool Content on Spans (staging only)
 
 `execute_tool` spans carry only the tool's name, type, call id and result size by default.

@@ -6,6 +6,8 @@
 
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
 from ogx.core.datatypes import StackConfig
 from ogx.core.server.fastapi_router_registry import collect_api_routes
 from ogx.core.server.server import (
@@ -133,6 +135,22 @@ async def test_lifespan_empty_apis_list_registers_no_provider_routers():
     assert not any(path.startswith("/v1/responses") for path in paths)
     assert not any(path.startswith("/v1/inference") for path in paths)
     assert "/v1/conversations" not in paths
+
+
+@pytest.mark.parametrize("step", ["initialize", "create_registry_refresh_task"])
+async def test_failed_start_logs_a_line_and_still_stops_the_server(monkeypatch, step):
+    # With the "server" category silenced, uvicorn's own report of a failed start is not logged.
+    errors = Mock()
+    monkeypatch.setattr("ogx.telemetry.server_errors.logger", errors)
+    app = _lifespan_app(StackConfig(distro_name="test", providers={}))
+    getattr(app.stack, step).side_effect = ConnectionRefusedError("postgres://user:secret-value@db")
+
+    with pytest.raises(ConnectionRefusedError):
+        await _registered_paths(app)
+
+    errors.error.assert_called_once()
+    assert errors.error.call_args.kwargs["error_type"] == "ConnectionRefusedError"
+    assert "secret-value" not in repr(errors.error.call_args)
 
 
 async def test_lifespan_absent_apis_list_registers_provider_routers():

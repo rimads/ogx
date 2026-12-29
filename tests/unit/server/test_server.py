@@ -261,3 +261,69 @@ class TestRemoveDisabledProviders:
         assert result["registered_resources"]["models"][0]["model_id"] == "llama-3-2-3b"
         assert result["registered_resources"]["models"][1]["model_id"] == "gpt-4o-mini"
         assert result["registered_resources"]["models"][2]["model_id"] == "granite-embedding-125m"
+
+
+class TestGlobalExceptionHandlerLogging:
+    """The handler must not print request values: no traceback for client errors, no messages for 5xx."""
+
+    @staticmethod
+    def _client():
+        from fastapi import APIRouter, FastAPI
+        from fastapi.exceptions import RequestValidationError
+        from fastapi.testclient import TestClient
+        from pydantic import BaseModel
+
+        from ogx.core.server.server import global_exception_handler
+
+        app = FastAPI()
+        app.exception_handler(RequestValidationError)(global_exception_handler)
+        app.exception_handler(Exception)(global_exception_handler)
+
+        class Body(BaseModel):
+            count: int
+
+        @app.post("/validate")
+        def validate(body: Body) -> dict:
+            return {}
+
+        router = APIRouter(prefix="/v1")
+
+        @router.get("/boom/{item}")
+        def boom(item: str, q: str) -> dict:
+            try:
+                raise KeyError(q)
+            except KeyError as e:
+                raise RuntimeError(f"failed for {q}") from e
+
+        app.include_router(router)
+        return TestClient(app, raise_server_exceptions=False)
+
+    def test_validation_error_prints_and_logs_nothing(self, capsys, monkeypatch):
+        mock_logger = Mock()
+        monkeypatch.setattr("ogx.telemetry.server_errors.logger", mock_logger)
+
+        response = self._client().post("/validate", json={"count": "secret-request-value"})
+
+        assert response.status_code == 400
+        captured = capsys.readouterr()
+        assert "secret-request-value" not in captured.out + captured.err
+        assert "Traceback" not in captured.out + captured.err
+        mock_logger.error.assert_not_called()
+
+    def test_server_error_logs_frames_without_messages(self, capsys, monkeypatch):
+        mock_logger = Mock()
+        monkeypatch.setattr("ogx.telemetry.server_errors.logger", mock_logger)
+
+        response = self._client().get("/v1/boom/secret-id?q=secret-query-value")
+
+        assert response.status_code == 500
+        captured = capsys.readouterr()
+        assert "secret" not in captured.out + captured.err
+        mock_logger.error.assert_called_once()
+        kwargs = mock_logger.error.call_args.kwargs
+        assert kwargs["error_type"] == "RuntimeError"
+        assert kwargs["route"] == "/v1/boom/{item}"
+        assert "builtins.RuntimeError" in kwargs["traceback"]
+        assert "builtins.KeyError" in kwargs["traceback"]
+        assert "in boom" in kwargs["traceback"]
+        assert "secret" not in repr(mock_logger.error.call_args)

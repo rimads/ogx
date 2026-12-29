@@ -531,7 +531,7 @@ class SqlAlchemySqlStoreImpl(SqlStore):
                 table_obj.update().where(*conditions).values({**(data or {}), column: value})
             )
             await session.commit()
-        return cast(CursorResult[Any], result).rowcount > 0
+        return bool(cast(CursorResult[Any], result).rowcount > 0)
 
     def _build_delete_statement(
         self,

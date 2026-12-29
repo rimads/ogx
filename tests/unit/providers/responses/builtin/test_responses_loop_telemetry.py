@@ -17,6 +17,8 @@ from openai.types.chat.chat_completion_chunk import (
     ChoiceDeltaToolCall,
     ChoiceDeltaToolCallFunction,
 )
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.trace import StatusCode
 
 from ogx.providers.inline.responses.builtin.responses import streaming
 from ogx_api.common.errors import ModelNotFoundError
@@ -200,6 +202,46 @@ async def test_response_that_raises_is_recorded_as_error(
     turns.assert_called_once_with(0, {"model": "unknown", "outcome": "error"})
     (summary,) = _summaries(caplog)
     assert summary["outcome"] == "error" and summary["turn_count"] == 0
+
+
+async def test_unexpected_error_logs_frames_without_the_message(openai_responses_impl, mock_inference_api, caplog):
+    mock_inference_api.openai_chat_completion.side_effect = RuntimeError(f"failed on {_MARKER}")
+
+    stream = await openai_responses_impl.create_openai_response(
+        CreateResponseRequest(input="Test input", model="gpt-4o", stream=True)
+    )
+    with caplog.at_level("ERROR"):
+        events = [event async for event in stream]
+
+    assert events[-1].type == "response.failed"
+    errors = [r for r in caplog.records if r.name == "ogx.server_errors"]
+    assert len(errors) == 1
+    assert "RuntimeError" in str(errors[0].msg)
+    assert _MARKER not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error, logged", [(RuntimeError(f"failed on {_MARKER}"), 1), (ValueError(f"bad value {_MARKER}"), 0)]
+)
+async def test_stream_that_fails_outside_the_loop_logs_server_errors_only(openai_responses_impl, caplog, error, logged):
+    async def failing_stream(*_args, **_kwargs):
+        raise error
+        yield
+
+    provider = TracerProvider()
+    with patch.object(openai_responses_impl, "_create_streaming_response", failing_stream):
+        stream = await openai_responses_impl.create_openai_response(
+            CreateResponseRequest(input="Test input", model="gpt-4o", stream=True)
+        )
+    with caplog.at_level("ERROR"), provider.get_tracer("test").start_as_current_span("POST /v1/responses") as span:
+        # The route answers with an error event for either.
+        with pytest.raises(type(error)):
+            await anext(stream)
+
+    lines = [r for r in caplog.records if r.name == "ogx.server_errors"]
+    assert len(lines) == logged
+    assert (span.status.status_code is StatusCode.ERROR) == bool(logged)
+    assert _MARKER not in caplog.text
 
 
 async def test_unknown_model_is_labelled_unknown(openai_responses_impl, mock_inference_api, recorded, caplog):

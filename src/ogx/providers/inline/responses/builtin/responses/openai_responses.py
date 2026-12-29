@@ -19,11 +19,14 @@ if TYPE_CHECKING:
     from ogx_api.skills import Skills
 
 import tiktoken
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 from pydantic import TypeAdapter
 
 from ogx.core.conversations.item_sync import SyncableConversations
 from ogx.core.conversations.validation import CONVERSATION_ID_PATTERN
 from ogx.core.datatypes import VectorStoresConfig
+from ogx.core.exceptions import translate_exception
 from ogx.core.task import (
     RequestContext,
     activate_request_context,
@@ -39,6 +42,7 @@ from ogx.providers.utils.responses.responses_store import (
     _OpenAIResponseObjectWithInputAndMessages,
 )
 from ogx.providers.utils.tools.mcp import MCPSessionManager
+from ogx.telemetry.server_errors import log_server_error
 from ogx_api import (
     AddItemsRequest,
     ConflictError,
@@ -126,6 +130,27 @@ class _BackgroundWorkItem:
 
     request_context: RequestContext
     kwargs: dict = field(default_factory=dict)
+
+
+async def _log_stream_failure(
+    events: AsyncIterator[OpenAIResponseObjectStream],
+) -> AsyncIterator[OpenAIResponseObjectStream]:
+    """Pass a stream on; if a server error ends it, log that and fail the request's span.
+
+    The answer has begun as a 200 by then, so the route can only add an error event, and nothing
+    else would tell the failure from a good answer.
+    """
+    async with aclosing(events):  # type: ignore[type-var]
+        try:
+            async for event in events:
+                yield event
+        except Exception as exc:
+            if translate_exception(exc).status_code >= 500:
+                log_server_error("Response stream failed", exc)
+                span = trace.get_current_span()
+                span.set_attribute("error.type", type(exc).__qualname__)
+                span.set_status(Status(StatusCode.ERROR))
+            raise
 
 
 class OpenAIResponsesImpl:
@@ -1047,7 +1072,7 @@ class OpenAIResponsesImpl:
         stream_gen = self._create_streaming_response(request)
 
         if request.stream:
-            return stream_gen
+            return _log_stream_failure(stream_gen)
         else:
             final_response = None
             final_event_type = None

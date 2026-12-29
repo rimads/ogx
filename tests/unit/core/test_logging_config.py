@@ -14,6 +14,7 @@ These tests verify that:
 3. Custom log levels from config.yaml are respected
 """
 
+import json
 import logging  # allow-direct-logging
 import os
 import tempfile
@@ -22,7 +23,8 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from ogx.log import LoggingConfig, _reset_logging_state, parse_yaml_config, setup_logging
+from ogx.log import LoggingConfig, _reset_logging_state, get_logger, parse_yaml_config, setup_logging
+from ogx.telemetry.server_errors import log_server_error
 
 
 @pytest.fixture(autouse=True)
@@ -265,3 +267,67 @@ class TestLoggingConfigIntegration:
         # Assert - pre-existing loggers must now reflect the updated level
         assert logging.getLogger("test.preexisting.auth").level == logging.DEBUG
         assert logging.getLogger("test.preexisting.server").level == logging.DEBUG
+
+
+class TestUvicornLoggerLevels:
+    """uvicorn's loggers follow the "server" category, so OGX_LOGGING can silence the access log."""
+
+    def test_uvicorn_loggers_default_to_info(self, monkeypatch):
+        monkeypatch.delenv("OGX_LOGGING", raising=False)
+        setup_logging()
+
+        for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+            assert logging.getLogger(name).level == logging.INFO
+
+    def test_all_critical_silences_the_access_log(self):
+        with patch.dict(os.environ, {"OGX_LOGGING": "all=critical"}):
+            setup_logging()
+
+        for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+            assert logging.getLogger(name).level == logging.CRITICAL
+        assert not logging.getLogger("uvicorn.access").isEnabledFor(logging.INFO)
+
+    def test_server_category_sets_uvicorn_level(self):
+        setup_logging({"server": logging.WARNING})
+
+        assert logging.getLogger("uvicorn.access").level == logging.WARNING
+        assert logging.getLogger("uvicorn.error").level == logging.WARNING
+
+
+@pytest.fixture
+def default_logging_afterwards():
+    """Listed before monkeypatch, so it runs once the test's environment is gone."""
+    yield
+    setup_logging()
+
+
+def test_server_errors_stay_on_while_the_rest_is_silenced(default_logging_afterwards, monkeypatch, capsys):
+    monkeypatch.setenv("OGX_LOGGING", "all=critical,server_errors=error")
+    monkeypatch.setenv("OGX_LOG_FORMAT", "json")
+    setup_logging()
+    # The fixture forgot the category this logger got when its module was imported.
+    get_logger(name="ogx.server_errors", category="server_errors")
+
+    get_logger(name="test.silenced", category="server").error("Failed to serve", detail="silenced")
+    value = "secret-value"
+    try:
+        try:
+            raise KeyError(value)
+        except KeyError as e:
+            raise ExceptionGroup(value, [ValueError(value)]) from e
+    except ExceptionGroup as e:
+        log_server_error("Unhandled exception", e, route="/v1/files/{file_id}")
+
+    (line,) = capsys.readouterr().err.strip().splitlines()
+    record = json.loads(line)
+    assert record["level"] == "error"
+    assert record["error_type"] == "ExceptionGroup"
+    assert record["route"] == "/v1/files/{file_id}"
+    for expected in (
+        "builtins.ExceptionGroup",
+        "builtins.ValueError",
+        "builtins.KeyError",
+        "in test_server_errors_stay_on",
+    ):
+        assert expected in record["traceback"]
+    assert value not in line

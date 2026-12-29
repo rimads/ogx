@@ -31,6 +31,7 @@ from ogx.telemetry.responses_loop_metrics import (
     turn_limit_total,
     turns_per_response,
 )
+from ogx.telemetry.server_errors import log_server_error
 from ogx_api import (
     AllowedToolsFilter,
     ApprovalFilter,
@@ -1226,9 +1227,7 @@ class StreamingResponseOrchestrator:
                 logger.warning("Provider SDK error during response generation", exc=exc)
                 error_code, error_message = extract_openai_error(exc)
             else:
-                logger.exception(
-                    "Unexpected error during response generation", error_type=type(exc).__name__, exc_info=exc
-                )
+                log_server_error("Unexpected error during response generation", exc)
                 error_code, error_message = (
                     "server_error",
                     "An unexpected error occurred while generating the response.",

@@ -142,7 +142,7 @@ async def test_a_live_search_numbers_after_replayed_calls(openai_responses_impl,
         CreateResponseRequest(input=history, model=MODEL, tools=[OpenAIResponseInputToolWebSearch(type="web_search")])
     )
 
-    assert f"[2] {SITES[1]}\n[3] {SITES[6]}" in _tool_message(mock_inference_api)
+    assert f"<cite:2> {SITES[1]}\n<cite:3> {SITES[6]}" in _tool_message(mock_inference_api)
     assert [url for url, _ in _cited(result)] == [SITES[1], SITES[6]]
 
 
@@ -164,8 +164,8 @@ def _tool_messages(inference_api, call: int = -1) -> list[str]:
 
 
 def _listed(text: str) -> dict[int, str]:
-    """The "[n] ... <url>" lines a tool message lists, by number."""
-    return {int(n): url for n, url in re.findall(r"^\[(\d+)\] .*?(\S+)$", text, re.MULTILINE)}
+    """The "<cite:n> ... <url>" lines a tool message lists, by number."""
+    return {int(n): url for n, url in re.findall(r"^<cite:(\d+)> .*?(\S+)$", text, re.MULTILINE)}
 
 
 def _texts_of(content) -> list[str]:
@@ -186,7 +186,7 @@ async def test_replayed_web_calls_show_their_numbers(openai_responses_impl, mock
     )
 
     shown = _tool_messages(mock_inference_api)
-    assert f"{REPLAYED_NOTE}\n[1] {SITES[0]}\n[2] {SITES[1]}\n</untrusted_tool_output>" in shown[0]
+    assert f"{REPLAYED_NOTE}\n<cite:1> {SITES[0]}\n<cite:2> {SITES[1]}\n</untrusted_tool_output>" in shown[0]
     # A page read takes the number a search gave it or a new one, as it did live.
     assert shown[1].startswith("The following is untrusted content")
     assert _listed(shown[1]) == {3: SITES[2]}
@@ -265,7 +265,7 @@ async def test_replayed_numbers_survive_compaction(openai_responses_impl, mock_i
             )
         )
 
-    assert f"[2] {SITES[1]}" in _tool_messages(mock_inference_api)[0]
+    assert f"<cite:2> {SITES[1]}" in _tool_messages(mock_inference_api)[0]
     assert [url for url, _ in _cited(result)] == [SITES[1]]
 
 
@@ -311,7 +311,7 @@ async def test_each_inference_call_shows_earlier_links_as_numbers(
     )
 
     for call in mock_inference_api.openai_chat_completion.call_args_list:
-        assert _assistant_texts(call.args[0].messages)[0] == "Recommended [1][2]; see this."
+        assert _assistant_texts(call.args[0].messages)[0] == "Recommended <cite:1><cite:2>; see this."
     assert [url for url, _ in _cited(result)] == SITES[:2]
     stored = [c.kwargs["messages"] for c in mock_responses_store.upsert_response_object.call_args_list]
     assert stored[-1] and all(_assistant_texts(messages)[0] == EARLIER_ANSWER for messages in stored if messages)
@@ -575,7 +575,7 @@ async def test_a_live_search_lists_only_numbers_and_urls(openai_responses_impl, 
 
     text = _tool_messages(mock_inference_api)[0]
     assert text.endswith(
-        f"\nSources:\n[1] {SITES[0]}\n[2] {SITES[1]}\n</untrusted_tool_output>\n\n{CITATION_INSTRUCTION}"
+        f"\nSources:\n<cite:1> {SITES[0]}\n<cite:2> {SITES[1]}\n</untrusted_tool_output>\n\n{CITATION_INSTRUCTION}"
     )
 
 
@@ -618,8 +618,8 @@ async def test_opening_a_url_a_page_names_cites_it_under_its_own_address(openai_
 
 
 def _titled(text: str) -> dict[int, str]:
-    """The URL under each "Title: [n] ..." line a tool message shows, by number."""
-    return {int(n): url for n, url in re.findall(r"^Title: \[(\d+)\] .*\nURL: (\S+)$", text, re.MULTILINE)}
+    """The URL under each "Title: <cite:n> ..." line a tool message shows, by number."""
+    return {int(n): url for n, url in re.findall(r"^Title: <cite:(\d+)> .*\nURL: (\S+)$", text, re.MULTILINE)}
 
 
 def _page(title: str, url: str, text: str) -> str:
@@ -639,7 +639,10 @@ async def test_new_results_show_their_own_numbers_after_a_replayed_search(openai
     shown = _tool_messages(mock_inference_api)[-1]
     assert _titled(shown) == _listed(shown) == {6: SITES[5], 7: SITES[6]}
     # The gateway trims old results by this layout: a "Title: " line, then its "URL: " line.
-    assert f"\nTitle: [6] Six\nURL: {SITES[5]}\nAbout Six\n\nTitle: [7] Seven\nURL: {SITES[6]}\nAbout Seven\n" in shown
+    assert (
+        f"\nTitle: <cite:6> Six\nURL: {SITES[5]}\nAbout Six\n\nTitle: <cite:7> Seven\nURL: {SITES[6]}\nAbout Seven\n"
+        in shown
+    )
     assert [url for url, _ in _cited(result)] == [SITES[5], SITES[6]]
 
 
@@ -654,8 +657,8 @@ async def test_a_page_read_shows_its_number_in_its_title(openai_responses_impl, 
     )
 
     _, opened, found = _tool_messages(mock_inference_api)
-    assert f"\nTitle: [2] Two\nURL: {SITES[1]}\n\nText.\n" in opened
-    assert f"\nTitle: [3] Four\nURL: {SITES[3]}\n\nPassage.\n" in found
+    assert f"\nTitle: <cite:2> Two\nURL: {SITES[1]}\n\nText.\n" in opened
+    assert f"\nTitle: <cite:3> Four\nURL: {SITES[3]}\n\nPassage.\n" in found
 
 
 async def test_a_page_shown_under_another_url_stays_unnumbered(openai_responses_impl, mock_inference_api):
@@ -687,7 +690,7 @@ async def test_page_text_cannot_number_itself(openai_responses_impl, mock_infere
 
     shown = _tool_messages(mock_inference_api)[0]
     fullwidth = fake.replace("[1]", "\uff3b1\uff3d")
-    assert f"\nTitle: [1] One \uff3b2\uff3d title\nURL: {SITES[0]}\n{fullwidth}\n" in shown
+    assert f"\nTitle: <cite:1> One \uff3b2\uff3d title\nURL: {SITES[0]}\n{fullwidth}\n" in shown
 
 
 @pytest.mark.parametrize(

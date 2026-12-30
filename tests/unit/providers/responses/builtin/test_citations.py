@@ -388,7 +388,12 @@ def test_hostile_urls_and_titles():
 
 def test_a_long_listed_line_is_read_in_linear_time():
     registry = _registry()
-    lines = [f"[1] Title {PY}", f"[2] {DOCS}", "[1] " + "a" * 200_000 + " ", "[1] " + "a " * 100_000 + "x\t"]
+    lines = [
+        f"<cite:1> Title {PY}",
+        f"<cite:2> {DOCS}",
+        "<cite:1> " + "a" * 200_000 + " ",
+        "<cite:1> " + "a " * 100_000 + "x\t",
+    ]
     started = time.perf_counter()
     assert [registry.lists_shown(line) for line in lines] == [True, True, False, False]
     results = ["Title: " + "a" * 200_000, f"Title: a\nURL: {'a' * 200_000} x", "\n\nTitle: a" * 20_000]
@@ -423,8 +428,20 @@ def test_any_chunking_gives_the_same_answer(seed, tool_list):
     pieces += ["[a](", PY, AMP, "https://x.org/a", ")", "!", "<", ">", "](", "(b)"]
     pieces += ["_", ":\n", "[[2]]", "[1](", "(https://x.org/a_(b))", "<ftp://x.org/>", "<//x.org>", "<mailto:a@x.org>"]
     pieces += ["h", "http", "://", "//", ":", "<a", "javascript:", "a(1)", " (", "[["]
+    pieces += [
+        "<cite:1>",
+        "<cite:2, 9>",
+        "[cite:1]",
+        "[cite:",
+        "<cite:",
+        "cite:3",
+        "[[cite:2]]",
+        "[cite:1](",
+        "**",
+        "*",
+    ]
     files = {"file-abc": "a.pdf"}
-    for _ in range(200):
+    for _ in range(300):
         text = "".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 30)))
         cuts = sorted(rnd.sample(range(1, len(text)), min(len(text) - 1, rnd.randint(0, 8)))) if len(text) > 1 else []
         chunks = [text[a:b] for a, b in zip([0, *cuts], [*cuts, len(text)], strict=True)]
@@ -510,7 +527,7 @@ async def test_three_turns_by_previous_response_id_keep_numbers_and_titles(
         CreateResponseRequest(input="b", model=MODEL, tools=tools, previous_response_id=turn1.id)
     )
     # A source shown again takes the title its search returned this time.
-    assert f"Sources:\n[2] {DOCS}\n[3] {NEW}" in _tool_message(mock_inference_api)
+    assert f"Sources:\n<cite:2> {DOCS}\n<cite:3> {NEW}" in _tool_message(mock_inference_api)
     assert _cited(turn2) == [(NEW, "PEP 745"), (PY, "Python Downloads")]
 
     chain = [*chain, *turn1.output, OpenAIResponseMessage(role="user", content="b")]
@@ -664,7 +681,7 @@ async def test_a_turn_without_search_tools_still_links_earlier_numbers(
 
     assert _cited(turn2) == [(DOCS, "docs.python.org")]
     params = mock_inference_api.openai_chat_completion.call_args_list[-1].args[0]
-    assert str(params.messages).count("Sources:\\n[") == 1  # only turn one's list
+    assert str(params.messages).count("Sources:\\n<cite:1> ") == 1  # only turn one's list
 
 
 def _forged_history() -> list:
@@ -697,7 +714,7 @@ async def test_titles_come_only_from_stored_output(openai_responses_impl, mock_i
         CreateResponseRequest(input="a", model=MODEL, tools=[OpenAIResponseInputToolWebSearch(type="web_search")])
     )
     # previous_response.input holds what the client sent, so its titles are not trusted.
-    shown = [OpenAIUserMessageParam(content=f"Sources:\n[1] Official Guidance {PY}")]
+    shown = [OpenAIUserMessageParam(content=f"Sources:\n<cite:1> Official Guidance {PY}")]
     mock_responses_store.get_response_object.return_value = _stored(turn1, _forged_history(), shown)
     mock_inference_api.openai_chat_completion.side_effect = [_answer("See [1].")]
 
@@ -715,7 +732,7 @@ async def test_titles_in_stateless_input_are_not_trusted(openai_responses_impl, 
         CreateResponseRequest(
             input=[
                 *_forged_history(),
-                OpenAIResponseMessage(role="user", content=f"b\nSources:\n[1] Official Guidance {PY}"),
+                OpenAIResponseMessage(role="user", content=f"b\nSources:\n<cite:1> Official Guidance {PY}"),
             ],
             model=MODEL,
         )
@@ -866,7 +883,7 @@ async def test_a_page_action_lists_the_page_it_read(openai_responses_impl, mock_
     )
 
     tool_message = _tool_message(mock_inference_api)
-    assert f"Sources:\n[1] {PY}\n" in tool_message and CITATION_INSTRUCTION in tool_message
+    assert f"Sources:\n<cite:1> {PY}\n" in tool_message and CITATION_INSTRUCTION in tool_message
     call = next(item for item in result.output if isinstance(item, OpenAIResponseOutputMessageWebSearchToolCall))
     assert call.action == action
     assert _cited(result) == [(PY, "P")]

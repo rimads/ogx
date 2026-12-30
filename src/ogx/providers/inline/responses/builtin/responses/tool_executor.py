@@ -57,7 +57,7 @@ from ogx_api import (
     WebSearchSource,
 )
 
-from .citations import REPLAYED_WEB_CALLS, CitationRegistry, escape_markers, map_text
+from .citations import REPLAYED_WEB_CALLS, CitationRegistry, escape_markers, escape_page, map_text
 from .types import ChatCompletionContext, ToolExecutionResult
 
 logger = get_logger(name=__name__, category="agents::builtin")
@@ -259,7 +259,7 @@ def show_replayed_web_calls(
         texts = [content] if isinstance(content, str) else [part.text for part in content]
         if any(text.startswith(_UNTRUSTED_TOOL_OUTPUT_HEADER) for text in texts):
             continue
-        shown = map_text(content, lambda text: citations.number_replayed(escape_markers(text)))
+        shown = map_text(content, lambda text: citations.number_replayed(escape_page(text)))
         messages[i] = message.model_copy(update={"content": _wrap_untrusted_tool_output(shown)})
 
 
@@ -865,8 +865,8 @@ class ToolExecutor:
                 msg_content = content_list
             else:
                 raise ValueError(f"Unknown result content type: {type(result_content)}")
-            if function.name == "web_search" and ctx is not None and ctx.citations:
-                msg_content = map_text(msg_content, escape_markers)
+            if ctx is not None and ctx.citations:
+                msg_content = map_text(msg_content, escape_page if function.name == "web_search" else escape_markers)
             if cited and (citations := ctx.citations) and ctx.response_format.type == "text":
                 # Without its number on it, the model may count a new result from 1, an older source's number.
                 msg_content = map_text(msg_content, lambda text: citations.number_titles(text, cited))
@@ -877,7 +877,7 @@ class ToolExecutor:
             # This is runtime-safe as the API accepts it, but mypy complains
             input_message = OpenAIToolMessageParam(content=msg_content, tool_call_id=tool_call_id)  # type: ignore[arg-type]
         else:
-            text = str(error_exc) if error_exc else "Tool execution failed"
+            text = escape_markers(str(error_exc)) if error_exc else "Tool execution failed"
             input_message = OpenAIToolMessageParam(content=text, tool_call_id=tool_call_id)
 
         return message, input_message

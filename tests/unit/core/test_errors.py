@@ -29,6 +29,7 @@ from ogx_api.common.errors import (
     ServiceNotEnabledError,
     TokenValidationError,
     UnsupportedModelError,
+    VectorStoreNotFoundError,
 )
 
 
@@ -48,6 +49,19 @@ class TestClientListCommand:
     def test_with_resource_plural(self):
         cmd = ClientListCommand("batches.list", resource_name_plural="batches")
         assert str(cmd) == "Use 'client.batches.list()' to list available batches."
+
+
+class TestNotFoundHints:
+    """A "not found" message only points at a client call that exists."""
+
+    def test_response_has_no_list_call(self):
+        assert str(ResponseNotFoundError("resp_abc")) == "Response 'resp_abc' not found."
+
+    def test_vector_store_names_its_list_call(self):
+        assert (
+            str(VectorStoreNotFoundError("vs_abc"))
+            == "Vector Store 'vs_abc' not found. Use 'client.vector_stores.list()' to list available Vector Stores."
+        )
 
 
 class TestTranslateExceptionToHttp:

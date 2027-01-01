@@ -154,7 +154,7 @@ class VectorStoreNotFoundError(ResourceNotFoundError):
     """raised when OGX cannot find a referenced vector store"""
 
     def __init__(self, vector_store_name: str) -> None:
-        super().__init__(vector_store_name, resource_type="Vector Store", client_command="vector_dbs.list")
+        super().__init__(vector_store_name, resource_type="Vector Store", client_command="vector_stores.list")
 
 
 class ToolGroupNotFoundError(ResourceNotFoundError):
@@ -391,7 +391,7 @@ class ResponseNotFoundError(ResourceNotFoundError):
     """raised when OGX cannot find a referenced response"""
 
     def __init__(self, response_id: str) -> None:
-        super().__init__(response_id, resource_type="Response", client_command="responses.list")
+        super().__init__(response_id, resource_type="Response")
 
 
 class ResponseInputItemNotFoundError(ResourceNotFoundError):

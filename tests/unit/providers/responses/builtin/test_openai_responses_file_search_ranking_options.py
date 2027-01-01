@@ -244,12 +244,17 @@ async def test_file_search_still_degrades_when_a_vector_store_fails(mock_vector_
     Only client-parameter errors are surfaced; an unreachable backend keeps degrading to no
     results from that store so the remaining stores can still answer.
     """
-    mock_vector_io_api.openai_search_vector_store.side_effect = ConnectionError("vector store is unreachable")
+    mock_vector_io_api.openai_search_vector_store.side_effect = [
+        ConnectionError("vector store is unreachable"),
+        VectorStoreSearchResponsePage(search_query=["limit"], has_more=False, data=[]),
+    ]
+    file_search_tool = _hybrid_search_file_search_tool()
+    file_search_tool.vector_store_ids = ["broken_store", "test_vector_store"]
 
     with caplog.at_level("WARNING"):
         result = await _tool_executor(mock_vector_io_api)._execute_file_search_via_vector_store(
             query="What is the travel reimbursement limit?",
-            response_file_search_tool=_hybrid_search_file_search_tool(),
+            response_file_search_tool=file_search_tool,
         )
 
     assert result.error_message is None

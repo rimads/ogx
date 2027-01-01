@@ -51,6 +51,7 @@ from ogx_api import (
     ToolInvocationResult,
     ToolRuntime,
     VectorIO,
+    VectorStoreSearchResponse,
     WebSearchActionFind,
     WebSearchActionOpenPage,
     WebSearchActionSearch,
@@ -295,6 +296,18 @@ def tool_result_has_error(error_exc: Exception | None, result: Any) -> bool:
     )
 
 
+# All the model is told when no store could be searched. The cause stays in the log: it can name a host, or show
+# that a store exists but is someone else's.
+_FILE_SEARCH_FAILED = (
+    "Failed to search the files because of an error. This does not mean that the files hold no matching content."
+)
+
+
+def _result_filename(result: VectorStoreSearchResponse) -> str:
+    """The name of the file a result is from, or "unknown": an id in its place would read as a name."""
+    return str(result.filename or (result.attributes or {}).get("filename") or "unknown")
+
+
 @dataclass
 class StartedToolCall:
     """A call whose network part already runs as a task; the task returns _execute_tool's result or its exception."""
@@ -402,10 +415,11 @@ class ToolExecutor:
         citations: CitationRegistry | None = None,
     ) -> ToolInvocationResult:
         """Execute file search using vector_stores.search API with filters support."""
-        search_results = []
+        search_results: list[VectorStoreSearchResponse] = []
 
         # Create search tasks for all vector stores
         async def search_single_store(vector_store_id):
+            """The store's results, or None if it could not be searched."""
             try:
                 search_mode = self.vector_stores_config.chunk_retrieval_params.default_search_mode
 
@@ -414,7 +428,7 @@ class ToolExecutor:
                     request=OpenAISearchVectorStoreRequest(
                         query=query,
                         filters=response_file_search_tool.filters,
-                        max_num_results=response_file_search_tool.max_num_results,
+                        max_num_results=response_file_search_tool.max_num_results or 10,  # null is the default
                         ranking_options=response_file_search_tool.ranking_options,
                         rewrite_query=False,
                         search_mode=search_mode,
@@ -425,19 +439,23 @@ class ToolExecutor:
                 # The caller sent a parameter this store cannot honour (e.g. ranking_options.hybrid_search
                 # on a provider that cannot apply the weights). That is the client's to fix, so let it
                 # reach responses.create as an error instead of degrading to an empty, indistinguishable
-                # result. Genuine store failures below still degrade to no results from that store.
+                # result. Genuine store failures below still degrade to no results from that store, unless
+                # every store fails.
                 raise
             except Exception as e:
                 logger.warning("Failed to search vector store", vector_store_id=vector_store_id, error=str(e))
-                return []
+                return None
 
         # Run all searches in parallel using gather
         search_tasks = [search_single_store(vid) for vid in response_file_search_tool.vector_store_ids]
         all_results = await asyncio.gather(*search_tasks)
 
+        if all_results and all(results is None for results in all_results):
+            raise RuntimeError(_FILE_SEARCH_FAILED)
+
         # Flatten results
         for results in all_results:
-            search_results.extend(results)
+            search_results.extend(results or [])
 
         # Get templates from vector stores config, fallback to constants
 
@@ -505,20 +523,15 @@ class ToolExecutor:
             if not file_id and result.attributes:
                 file_id = result.attributes.get("document_id")
 
-            filename = result.filename
-            if not filename and result.attributes:
-                filename = result.attributes.get("filename")
-            if not filename:
-                filename = "unknown"
-
             if file_id not in citation_files:
-                citation_files[file_id] = filename
+                citation_files[file_id] = _result_filename(result)
 
         # Cast to proper InterleavedContent type (list invariance)
         return ToolInvocationResult(
             content=content_items,  # type: ignore[arg-type]
             metadata={
                 "document_ids": [r.file_id for r in search_results],
+                "filenames": [_result_filename(r) for r in search_results],
                 "chunks": [r.content[0].text if r.content else "" for r in search_results],
                 "scores": [r.score for r in search_results],
                 "attributes": [r.attributes or {} for r in search_results],
@@ -826,7 +839,7 @@ class ToolExecutor:
                         message.results.append(
                             OpenAIResponseOutputMessageFileSearchToolCallResults(
                                 file_id=doc_id,
-                                filename=doc_id,
+                                filename=metadata["filenames"][i],
                                 text=text if text is not None else "",
                                 score=score if score is not None else 0.0,
                                 attributes=attrs,
